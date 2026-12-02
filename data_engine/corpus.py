@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from data_engine.clean import doc_id_filename
+from data_engine.clean import doc_id_filename, is_sha256_hex
 from data_engine.errors import EngineError
 
 
@@ -28,8 +28,37 @@ def corpus_paths(root: Path) -> dict[str, Path]:
 
 
 def document_path(root: Path, doc_id: str) -> Path:
-    """JSON path for one document."""
-    return corpus_paths(root)["documents"] / f"{doc_id_filename(doc_id)}.json"
+    """JSON path for one document. The name stays inside the documents directory."""
+    return _direct_child(corpus_paths(root)["documents"], f"{doc_id_filename(doc_id)}.json")
+
+
+def commit_path(root: Path, doc_id: str) -> Path:
+    """JSON path for one admission commit."""
+    return _direct_child(corpus_paths(root)["commits"], f"{doc_id_filename(doc_id)}.json")
+
+
+def blob_path(root: Path, raw_sha256: str) -> Path:
+    """Path of one source blob. The digest is the file name."""
+    if not is_sha256_hex(raw_sha256):
+        raise ValueError("blob name is not a sha256 digest")
+    return _direct_child(corpus_paths(root)["blobs"], raw_sha256)
+
+
+def sidecar_path(root: Path, raw_sha256: str) -> Path:
+    """Path of the sidecar stored beside a source blob."""
+    if not is_sha256_hex(raw_sha256):
+        raise ValueError("blob name is not a sha256 digest")
+    return _direct_child(corpus_paths(root)["sidecars"], f"{raw_sha256}.json")
+
+
+def _direct_child(folder: Path, name: str) -> Path:
+    """Return folder/name only when name is a single path component."""
+    if not name or name != Path(name).name or name in {".", ".."}:
+        raise ValueError("path escapes its directory")
+    path = folder / name
+    if path.resolve().parent != folder.resolve():
+        raise ValueError("path escapes its directory")
+    return path
 
 
 def load_documents(root: Path) -> list[dict]:

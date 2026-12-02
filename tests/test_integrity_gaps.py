@@ -13,10 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from data_engine.audit import audit_corpus
+from data_engine.clean import doc_id_filename, doc_id_for
 from data_engine.config import load_config
 from data_engine.correct import correct_metadata
 from data_engine.corpus import corpus_paths, document_path
-from data_engine.recover import recover
+from data_engine.recover import commit_is_consistent, recover
 from data_engine.storage import _fsync_dir, append_jsonl, read_jsonl, write_json_atomic
 from tests.test_data_engine import CorpusCase, far_text
 
@@ -206,6 +207,90 @@ class CrashGapTests(CorpusCase):
             self.assertEqual(paths["assignments"].read_bytes(), b"")
             self.assertEqual(paths["manifest"].read_bytes(), b"")
             self.assertIn("commit_mismatch", _codes(audit_corpus(root, load_config(root))))
+
+
+class PathContainmentTests(CorpusCase):
+    def test_document_ids_are_lowercase_sha256_names(self) -> None:
+        digest = doc_id_for("Teny")[len("sha256:") :]
+        self.assertEqual(doc_id_filename("sha256:" + digest), digest)
+        escape, _filename = _escape_id()
+        for bad in (
+            "sha256:" + digest.upper(),
+            "sha256:" + digest[:-1] + "g",
+            escape,
+            "sha256:" + ("\\" * 64),
+            "sha256:" + digest[:-1],
+        ):
+            with self.assertRaises(ValueError):
+                doc_id_filename(bad)
+
+    def test_hostile_commit_cannot_write_outside_the_corpus(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "corpus"
+            root.mkdir()
+            self.make_root(root)
+            doc_id, filename = _escape_id()
+            outside = base / f"{filename.split('/')[-1]}.json"
+            outside.write_bytes(b"keep\n")
+            secret = base / "secret"
+            secret.mkdir()
+            commits = corpus_paths(root)["commits"]
+            commits.mkdir(parents=True)
+            payload = {
+                "applied": False,
+                "assignment": {"cluster_key": doc_id, "doc_id": doc_id, "split": "train"},
+                "document": {
+                    "cluster_key": doc_id,
+                    "doc_id": doc_id,
+                    "domain": "typography",
+                    "language": "en",
+                    "raw_sha256": "../../../../secret",
+                    "split": "train",
+                    "text": "planted",
+                },
+                "manifest": {
+                    "doc_id": doc_id,
+                    "domain": "typography",
+                    "language": "en",
+                    "raw_sha256": "../../../../secret",
+                    "split": "train",
+                },
+            }
+            self.assertFalse(commit_is_consistent(payload))
+            (commits / "planted.json").write_text(json.dumps(payload), encoding="utf-8")
+            documents = corpus_paths(root)["documents"]
+            documents.mkdir(parents=True)
+            (documents / f"{'ab' * 32}.json").write_text(
+                json.dumps(
+                    {
+                        "doc_id": "sha256:" + "ab" * 32,
+                        "raw_sha256": "../../../../secret",
+                        "text": "no",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = recover(root)
+            findings = audit_corpus(root, load_config(root))
+            self.assertGreaterEqual(report.skipped_conflicts, 1)
+            self.assertEqual(outside.read_bytes(), b"keep\n")
+            self.assertTrue(secret.is_dir())
+            self.assertEqual([path.name for path in base.iterdir() if path.is_file()], [outside.name])
+            self.assertIn("commit_conflict", _codes(findings))
+            self.assertNotIn("planted", " ".join(item.detail for item in findings))
+            joined = " ".join(f"{item.subject} {item.detail}" for item in findings)
+            self.assertNotIn("../", joined)
+
+
+def _escape_id() -> tuple[str, str]:
+    """A 71-character id whose filename would leave datasets/processed/documents."""
+    leaf = "escaped"
+    relative = ("../" * 4) + leaf
+    filename = relative + ("x" * (64 - len(relative)))
+    if len(filename) != 64 or "/" not in filename:
+        raise AssertionError("escape fixture is not 64 characters")
+    return "sha256:" + filename, filename
 
 
 class ExportAuditTests(CorpusCase):

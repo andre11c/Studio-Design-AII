@@ -8,7 +8,7 @@ from pathlib import Path
 
 from data_engine.clean import doc_id_for, sha256_bytes, sha256_text
 from data_engine.config import EngineConfig
-from data_engine.corpus import corpus_paths, iter_document_files
+from data_engine.corpus import blob_path, corpus_paths, iter_document_files
 from data_engine.correct import ALLOWED_FIELDS, apply_corrections
 from data_engine.recover import commit_is_consistent
 from data_engine.simhash import simhash
@@ -61,7 +61,12 @@ def _audit_unlocked(root: Path, config: EngineConfig) -> list[Finding]:
             documents[doc_id] = parsed
         raw_sha = parsed.get("raw_sha256")
         if isinstance(raw_sha, str):
-            _audit_blob(paths["blobs"] / raw_sha, raw_sha, findings)
+            try:
+                stored = blob_path(root, raw_sha)
+            except ValueError:
+                findings.append(Finding("corrupt_blob", "blob", "name"))
+            else:
+                _audit_blob(stored, raw_sha, findings)
     _audit_assignments(journals["assignments"], documents, findings)
     _audit_manifest(journals["manifest"], documents, findings)
     _audit_corrections(journals["corrections"], set(documents), findings)

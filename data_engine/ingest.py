@@ -9,7 +9,7 @@ from pathlib import Path
 
 from data_engine.clean import PRETOKEN_METHOD, doc_id_for, normalize_text, sha256_bytes, words
 from data_engine.config import EngineConfig
-from data_engine.corpus import corpus_paths, linked_groups
+from data_engine.corpus import blob_path, corpus_paths, linked_groups, sidecar_path
 from data_engine.errors import EngineError, FileConflict
 from data_engine.language import check_language
 from data_engine.license import check_license
@@ -71,7 +71,7 @@ def _ingest_locked(
 ) -> IngestResult:
     paths = corpus_paths(root)
     try:
-        write_once_bytes(paths["blobs"] / raw_sha256, raw, expected_hash=raw_sha256)
+        write_once_bytes(blob_path(root, raw_sha256), raw, expected_hash=raw_sha256)
     except FileConflict:
         _quarantine(root, "file_conflict", raw_sha256, "blob")
         return IngestResult("quarantine", "file_conflict", "", raw_sha256, "")
@@ -79,7 +79,7 @@ def _ingest_locked(
         _quarantine(root, "binary_rejected", raw_sha256, "nul")
         return IngestResult("quarantine", "binary_rejected", "", raw_sha256, "")
     try:
-        sidecar_state = write_once_bytes(paths["sidecars"] / f"{raw_sha256}.json", sidecar_bytes)
+        sidecar_state = write_once_bytes(sidecar_path(root, raw_sha256), sidecar_bytes)
     except FileConflict:
         _quarantine(root, "sidecar_conflict", raw_sha256, "sidecar")
         log.info("quarantine reason=sidecar_conflict raw_sha256=%s", raw_sha256)

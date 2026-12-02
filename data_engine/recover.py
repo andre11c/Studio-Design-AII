@@ -13,8 +13,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from data_engine.clean import doc_id_for
-from data_engine.corpus import corpus_paths, document_path, iter_document_files
+from data_engine.clean import doc_id_filename, doc_id_for
+from data_engine.corpus import commit_path, corpus_paths, document_path, iter_document_files
 from data_engine.errors import EngineError
 from data_engine.storage import (
     append_jsonl_if_absent,
@@ -63,6 +63,10 @@ def commit_is_consistent(payload: dict) -> bool:
     doc_id = record.get("doc_id")
     split = record.get("split")
     if not isinstance(doc_id, str) or split not in {"train", "validation"}:
+        return False
+    try:
+        doc_id_filename(doc_id)
+    except ValueError:
         return False
     if assignment.get("doc_id") != doc_id or manifest.get("doc_id") != doc_id:
         return False
@@ -119,9 +123,7 @@ def recover_unlocked(root: Path) -> RecoveryReport:
 
 def publish_admission(root: Path, record: dict, reason: str) -> None:
     """Record one admitted document, then publish its file and journal rows."""
-    paths = corpus_paths(root)
-    filename = record["doc_id"].split(":", 1)[1]
-    commit_path = paths["commits"] / f"{filename}.json"
+    commit_file = commit_path(root, record["doc_id"])
     assignment = {
         "assigned_at": record["ingested_at"],
         "cluster_key": record["cluster_key"],
@@ -137,9 +139,9 @@ def publish_admission(root: Path, record: dict, reason: str) -> None:
         "raw_sha256": record["raw_sha256"],
         "split": record["split"],
     }
-    if not commit_path.exists():
+    if not commit_file.exists():
         write_json_atomic(
-            commit_path,
+            commit_file,
             {
                 "applied": False,
                 "assignment": assignment,
@@ -147,7 +149,7 @@ def publish_admission(root: Path, record: dict, reason: str) -> None:
                 "manifest": manifest,
             },
         )
-    outcome = _ensure_commit(root, commit_path)
+    outcome = _ensure_commit(root, commit_file)
     if outcome.skipped:
         raise EngineError("commit_conflict", record["doc_id"])
 
