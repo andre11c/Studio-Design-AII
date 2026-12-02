@@ -23,6 +23,7 @@ from data_engine.storage import (
     _fsync_dir,
     _write_temp,
     append_jsonl,
+    corpus_lock,
     read_jsonl,
     repair_torn_jsonl,
     write_json_atomic,
@@ -147,6 +148,41 @@ class DurableWriteTests(unittest.TestCase):
             self.assertFalse(planted.exists())
             self.assertFalse((blobs / ("ab" * 32)).exists())
             self.assertEqual(outside.read_bytes(), b"keep\n")
+
+    def test_journal_and_lock_symlinks_are_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside_dir = base / "outside"
+            outside_dir.mkdir()
+            dangling = outside_dir / "assignments.jsonl"
+            existing = outside_dir / "manifest.jsonl"
+            existing.write_bytes(b"keep\n")
+            empty = outside_dir / "lock"
+            empty.write_bytes(b"")
+            root = base / "corpus"
+            processed = root / "datasets" / "processed"
+            processed.mkdir(parents=True)
+            assignments = processed / "assignments.jsonl"
+            manifest = processed / "manifest.jsonl"
+            lock = processed / ".lock"
+            try:
+                assignments.symlink_to(dangling)
+                manifest.symlink_to(existing)
+                lock.symlink_to(empty)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            append_jsonl(assignments, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
+            append_jsonl(manifest, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
+            with corpus_lock(root):
+                pass
+            self.assertFalse(dangling.exists())
+            self.assertEqual(existing.read_bytes(), b"keep\n")
+            self.assertEqual(empty.read_bytes(), b"")
+            self.assertFalse(assignments.is_symlink())
+            self.assertFalse(manifest.is_symlink())
+            self.assertFalse(lock.is_symlink())
+            self.assertEqual(read_jsonl(assignments)[0]["split"], "train")
+            self.assertIn(b"\0", lock.read_bytes())
 
 
 class CrashGapTests(CorpusCase):

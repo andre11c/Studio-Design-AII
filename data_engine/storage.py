@@ -25,6 +25,8 @@ def write_once_bytes(path: Path, data: bytes, expected_hash: str | None = None) 
     name, a truncated earlier write is replaced with data that does.
     """
     _mkdir(path.parent)
+    if path.is_symlink():
+        path.unlink()
     if path.exists():
         current = path.read_bytes()
         if current == data:
@@ -43,20 +45,21 @@ def write_once_bytes(path: Path, data: bytes, expected_hash: str | None = None) 
 
 
 def append_jsonl(path: Path, record: dict) -> None:
-    """Append one JSON object and sync it. A torn tail must be repaired first."""
-    created = not path.exists()
+    """Append one JSON object and sync it. A symlink is replaced, not followed."""
     _mkdir(path.parent)
-    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-    mode = "wb" if created else "rb+"
-    with path.open(mode) as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() > 0:
-            handle.seek(-1, os.SEEK_END)
-            if handle.read(1) != b"\n":
+    line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    fd, created = _open_regular(path)
+    try:
+        end = os.lseek(fd, 0, os.SEEK_END)
+        if end > 0:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b"\n":
                 raise EngineError("torn_journal", path.name)
-        handle.write(line.encode("utf-8"))
-        handle.flush()
-        os.fsync(handle.fileno())
+            os.lseek(fd, 0, os.SEEK_END)
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     if created:
         _fsync_dir(path.parent)
 
@@ -80,7 +83,7 @@ def read_jsonl(path: Path) -> list[dict]:
 
 def inspect_jsonl(path: Path) -> tuple[list[dict], list[str]]:
     """Return records and problem codes without changing the file."""
-    if not path.exists():
+    if path.is_symlink() or not path.exists():
         return [], []
     data = path.read_bytes()
     if not data:
@@ -110,6 +113,9 @@ def repair_torn_jsonl(path: Path) -> bool:
     The repaired bytes are published with a replace, so a crash while writing
     the temporary file leaves the previous journal unchanged.
     """
+    if path.is_symlink():
+        path.unlink()
+        return True
     if not path.exists():
         return False
     data = path.read_bytes()
@@ -145,6 +151,8 @@ def canonical_json(payload: dict) -> bytes:
 def replace_incomplete_file(path: Path, data: bytes) -> str:
     """Publish data when the current file is missing or is an unfinished write."""
     _mkdir(path.parent)
+    if path.is_symlink():
+        path.unlink()
     if path.exists() and path.read_bytes() == data:
         _discard_partial(path)
         return "exists"
@@ -160,7 +168,7 @@ def corpus_lock(root: Path, timeout_seconds: float = 30.0):
     """Exclusive lock. The kernel releases it if this process dies."""
     lock_path = root / "datasets" / "processed" / ".lock"
     _mkdir(lock_path.parent)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    fd, _created = _open_regular(lock_path)
     try:
         _ensure_lock_byte(fd)
         deadline = time.monotonic() + timeout_seconds
@@ -253,6 +261,25 @@ def _discard_partial(path: Path) -> None:
         return
     if partial.is_file() and path.is_file() and not path.is_symlink() and partial.read_bytes() == path.read_bytes():
         partial.unlink()
+
+
+def _open_regular(path: Path) -> tuple[int, bool]:
+    """Open a regular file. A symlink at this path is removed and not followed."""
+    create = os.O_CREAT | os.O_EXCL | os.O_RDWR | _binary_flag() | _nofollow_flag()
+    existing = os.O_RDWR | _binary_flag() | _nofollow_flag()
+    for _ in range(2):
+        if path.is_symlink():
+            path.unlink()
+        try:
+            return os.open(path, create, 0o644), True
+        except FileExistsError:
+            try:
+                return os.open(path, existing), False
+            except OSError:
+                if path.is_symlink():
+                    continue
+                raise
+    raise OSError("path is not a regular file")
 
 
 def _binary_flag() -> int:
