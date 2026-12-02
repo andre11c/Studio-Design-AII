@@ -1,2 +1,4 @@
-# Базовые зависимости будут добавляться по мере реализации модулей.
-# Например: torch, numpy, fastapi, uvicorn, pytest
+# Local Teny web application (api/main.py, run_web.py).
+fastapi==0.165.0
+uvicorn==0.55.0
+jinja2==3.1.6
