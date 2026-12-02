@@ -225,16 +225,15 @@ def _write_temp(path: Path, data: bytes) -> Path:
 
 
 def _open_partial(temporary: Path) -> int:
-    """Open a regular temporary file. An existing symlink is removed, not followed."""
+    """Open a regular temporary file. A symlink is removed before the open."""
     create = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _binary_flag() | _nofollow_flag()
     truncate = os.O_TRUNC | os.O_WRONLY | _binary_flag() | _nofollow_flag()
     for _ in range(2):
+        if temporary.is_symlink():
+            temporary.unlink()
         try:
             return os.open(temporary, create, 0o644)
         except FileExistsError:
-            if temporary.is_symlink():
-                temporary.unlink()
-                continue
             try:
                 return os.open(temporary, truncate, 0o644)
             except OSError:
@@ -242,6 +241,12 @@ def _open_partial(temporary: Path) -> int:
                     temporary.unlink()
                     continue
                 raise
+        except FileNotFoundError:
+            # Windows can report this when O_NOFOLLOW is absent and the name is a dangling link.
+            if temporary.is_symlink():
+                temporary.unlink()
+                continue
+            raise
     raise OSError("partial path is not a regular file")
 
 

@@ -184,6 +184,35 @@ class DurableWriteTests(unittest.TestCase):
             self.assertEqual(read_jsonl(assignments)[0]["split"], "train")
             self.assertIn(b"\0", lock.read_bytes())
 
+    def test_dangling_partial_symlink_is_removed_before_open(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            folder = base / "corpus"
+            folder.mkdir()
+            target = folder / "document.json"
+            partial = target.with_name(target.name + ".partial")
+            missing = base / "missing" / "outside.txt"
+            missing.parent.mkdir()
+            try:
+                partial.symlink_to(missing)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            opened_while_link: list[bool] = []
+            real_open = os.open
+
+            def spy(path, flags, mode=0o777, *args, **kwargs):
+                if str(path).endswith(".partial"):
+                    opened_while_link.append(Path(path).is_symlink())
+                return real_open(path, flags, mode)
+
+            with patch("data_engine.storage._nofollow_flag", return_value=0):
+                with patch("data_engine.storage.os.open", side_effect=spy):
+                    written = _write_temp(target, b"corpus\n")
+            self.assertEqual(opened_while_link, [False])
+            self.assertFalse(missing.exists())
+            self.assertFalse(written.is_symlink())
+            self.assertEqual(written.read_bytes(), b"corpus\n")
+
 
 class CrashGapTests(CorpusCase):
     def test_each_gap_between_writes_is_finished_from_a_consistent_commit(self) -> None:
