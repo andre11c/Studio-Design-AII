@@ -61,9 +61,23 @@ def doc_id_for(text: str) -> str:
     return "sha256:" + sha256_text(text)
 
 
+def is_sha256_hex(value: str) -> bool:
+    """True when value is the 64 lowercase hex digits of a SHA-256 digest."""
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return value == value.lower()
+
+
 def doc_id_filename(doc_id: str) -> str:
-    """Filesystem name for a document id."""
+    """Filesystem name for a document id. Only a sha256 hex id is accepted."""
     prefix = "sha256:"
-    if not doc_id.startswith(prefix) or len(doc_id) != len(prefix) + 64:
+    if not isinstance(doc_id, str) or not doc_id.startswith(prefix):
         raise ValueError("document id is not a sha256 id")
-    return doc_id[len(prefix) :]
+    digest = doc_id[len(prefix) :]
+    if not is_sha256_hex(digest):
+        raise ValueError("document id is not a sha256 id")
+    return digest
