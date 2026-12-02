@@ -1,0 +1,4 @@
+# Optional. run_web.py and api/main.py do not import PyTorch.
+# The development machine has torch 2.15.0+cpu. CUDA is not required.
+# Install this only when working on language/model or language/training.
+torch==2.15.0

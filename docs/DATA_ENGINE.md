@@ -9,6 +9,10 @@
 python -m data_engine --root . ingest --input material.txt --sidecar material.json
 python -m data_engine --root . export
 python -m data_engine --root . stats
+python -m data_engine --root . report
+python -m data_engine --root . topics list
+python -m data_engine --root . topics confirm --doc-id sha256:...
+python -m data_engine --root . holdout add --doc-id sha256:...
 ```
 
 Проверки:
@@ -25,7 +29,7 @@ python -m unittest discover -s tests -t . -v
 4. Нормализует текст и считает SHA-256. Повтор того же текста не создаёт второй документ.
 5. Считает SimHash. Ширина и порог Хэмминга читаются из `configs/data_engine.yaml` (64 бита и 3).
 6. Назначает Train или Validation всему кластеру сразу. Кластер — это близкие дубликаты одного языка и документы одной `source.group`, включая цепочку связей.
-7. Пишет экспорт `datasets/processed/tokenizer/train.jsonl` только из Train.
+7. Пишет экспорт `datasets/processed/tokenizer/train.jsonl` только из Train и только из документов, которые не входят в Test Holdout, не являются их близкими дубликатами или частью той же группы и имеют подтверждённые лицензию и происхождение.
 
 Отказ не удаляет уже сохранённые байты. Причина попадает в `datasets/processed/quarantine.jsonl` без текста документа. Журнал `logs/data_engine.log` пишет идентификаторы и хеши.
 
@@ -45,7 +49,19 @@ python -m unittest discover -s tests -t . -v
 }
 ```
 
-`origin` может быть только `manual`. `domain` — один из кодов: `graphic_design`, `branding`, `typography`, `color_science`, `ux_ui`, `web_design`, `editorial`, `packaging`, `motion`, `design_3d`, `product_design`, `design_history`, `design_theory`. Язык — `ru` или `en`.
+`origin` может быть только `manual`: файл передал человек с локального диска. Это не происхождение произведения. Происхождение — отдельное поле `source.provenance`: `project_original` или `external_manual`. Значение `manual` в этом поле отклоняется. Без него документ не входит в BPE и pretraining. Язык — `ru` или `en`. Формат файла — UTF-8 без NUL. PDF, HTML и DOCX конвейер не разбирает.
+
+Порядок для оператора и шаблоны sidecar: `docs/CORPUS.md`.
+
+`domain` задаётся в sidecar и не выводится из текста. Общие темы: `general`, `popular_science`, `technical_documentation`, `programming`, `technology`. Дизайнерские темы: `graphic_design`, `branding`, `typography`, `color_science`, `composition`, `ux_ui`, `web_design`, `packaging`, `advertising`, `editorial`, `motion`, `design_3d`, `product_design`, `design_history`, `design_theory`. Текст о технологиях остаётся в общей группе. Неизвестный код, включая `photography`, не принимается.
+
+Подтверждение темы — отдельная запись оператора:
+
+```text
+python -m data_engine --root . topics confirm --doc-id sha256:...
+```
+
+Она не меняет текст и не меняет split. Документ без подтверждения остаётся в корпусе и виден в отчёте как `Topic unconfirmed`.
 
 `source.group` обязателен. Все материалы одной группы остаются в одном split. Новые документы группы наследуют уже назначенный split.
 
@@ -65,6 +81,38 @@ python -m unittest discover -s tests -t . -v
 
 `bpe_token_count` в документе и `bpe_tokens` в отчёте равны `null`. Сейчас считаются символы, слова и pretokens методом `unicode_words_v1`. Число токенов BPE появится только после обучения собственного токенизатора на Train.
 
+## Восстановление после прерывания
+
+Перед ingest, export и stats движок приводит корпус в читаемое состояние:
+
+- незавершённая последняя строка JSONL удаляется, если она не является целым JSON;
+- blob, чьё содержимое не совпадает с SHA-256 в имени, переносится в `datasets/raw/blobs_corrupt/`;
+- sidecar, который не читается как JSON-объект, переносится в `datasets/raw/sidecars_corrupt/`;
+- повреждённый документ переносится в `datasets/processed/documents_corrupt/` и собирается заново из blob, sidecar и уже записанного split;
+- отсутствующая строка manifest или assignment дописывается из целого документа.
+
+Уже записанный split не меняется. Если документ и assignment расходятся, экспорт останавливается с `assignment_mismatch`. Повреждённая строка в середине журнала даёт `journal_corrupt` и не вырезается молча.
+
+Файл `datasets/processed/.lock` хранит PID. Если процесс завершился, следующая команда снимает блокировку. На Windows наличие PID проверяется через `OpenProcess`: `os.kill(pid, 0)` там означает Ctrl+C и не используется. Пустой lock без PID снимается только когда ему больше пяти минут. Запись журнала и `write_once` идёт в двоичном режиме и завершается `fsync`, чтобы Windows не подменял переводы строк.
+
+Команды `ingest`, `export`, `stats`, `report`, `topics` и `holdout` при ожидаемой ошибке печатают `error <reason>` и возвращают код 2.
+
+## Отчёт и проверка качества
+
+`python -m data_engine --root . report` читает уже сохранённые документы, карантин и журнал дубликатов. Пустой корпус печатает нули. Статус `insufficient` означает, что Train меньше 1000 документов или 1 000 000 символов. `ready_for_review` означает только эти два порога и не запускает обучение.
+
+Отчёт также считает пустые и слишком короткие отказы, повреждённый UTF-8, недопустимую лицензию, точные дубликаты и флаги принятых документов: повтор строки длиннее 40 символов, смешение кириллицы и латиницы, текст длиннее 1 000 000 символов. Флаг не удаляет оригинал. Причина отказа остаётся в `datasets/processed/quarantine.jsonl`.
+
+Test holdout добавляется только явной командой `holdout add`. Команда дописывает `datasets/processed/splits/test_holdout.jsonl` и не меняет `split` в документе. Документы из Train сами в test не переносятся. Test не передаётся в обучение токенизатора и в pretraining.
+
 ## Ограничения версии
 
 Исправление уже принятых метаданных отдельным журналом поправок не реализовано: другой sidecar для тех же байтов даёт конфликт и не затирает старый файл. Блокировка рассчитана на один локальный процесс. Порог длины по умолчанию — 200 символов после очистки.
+
+## Проверки контраста
+
+Результаты WCAG не входят в корпус и не меняют split, экспорт или карантин. `tools/contrast/store.py` пишет их в `storage/checks/`, используя `write_once_bytes`, `append_jsonl`, `read_jsonl` и `write_jsonl_atomic` из `data_engine/storage.py`. У записи есть `check_id`, время UTC, исходные цвета, коэффициент и SHA-256. Повторное чтение пересчитывает коэффициент из сохранённых цветов. Несовпадение хеша или коэффициента отклоняет запись. Веб-API читает этот каталог отдельным просмотром: повреждённая запись попадает в список ошибок и не скрывает остальные. Удаление одной проверки убирает её файл и строку журнала и не трогает соседние записи и `datasets/`. Если журнал повреждён, переписывается только файл записи, журнал остаётся как есть.
+
+Палитры тоже не входят в корпус. `tools/color/store.py` пишет их в `storage/palettes/` теми же функциями записи. Цвета гармоний пересчитываются из сохранённого HEX при чтении.
+
+Изображения и отчёты Vision тоже не входят в корпус и не становятся учебными примерами. `vision/store.py` пишет байты в `storage/images/originals/`, а отчёт отдельно в `storage/images/analyses/`. Повторное чтение сверяет SHA-256 отчёта и байты оригинала. Сам Data Engine по-прежнему не обслуживает страницу.

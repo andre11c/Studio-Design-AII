@@ -1,4 +1,4 @@
-"""Sidecar checks and the closed set of design domains."""
+"""Sidecar checks and the closed topic lists."""
 
 from __future__ import annotations
 
@@ -7,16 +7,27 @@ from datetime import datetime
 
 from data_engine.errors import EngineError
 
-DOMAINS = frozenset(
+GENERAL_DOMAINS = frozenset(
+    {
+        "general",
+        "popular_science",
+        "technical_documentation",
+        "programming",
+        "technology",
+    }
+)
+DESIGN_DOMAINS = frozenset(
     {
         "graphic_design",
         "branding",
         "typography",
         "color_science",
+        "composition",
         "ux_ui",
         "web_design",
-        "editorial",
         "packaging",
+        "advertising",
+        "editorial",
         "motion",
         "design_3d",
         "product_design",
@@ -24,6 +35,17 @@ DOMAINS = frozenset(
         "design_theory",
     }
 )
+DOMAINS = GENERAL_DOMAINS | DESIGN_DOMAINS
+PROVENANCE = frozenset({"project_original", "external_manual"})
+
+
+def topic_family(domain: str) -> str:
+    """Return general, design, or unclassified. Technology is not design."""
+    if domain in GENERAL_DOMAINS:
+        return "general"
+    if domain in DESIGN_DOMAINS:
+        return "design"
+    return "unclassified"
 
 
 def load_sidecar(data: bytes) -> dict:
@@ -59,6 +81,8 @@ def validate_sidecar(payload: dict) -> None:
         raise EngineError("schema_invalid", "source.group")
     if source["origin"] != "manual":
         raise EngineError("origin_not_manual", str(source["origin"]))
+    if "provenance" in source and source["provenance"] not in PROVENANCE:
+        raise EngineError("provenance_invalid", str(source["provenance"]))
     collected = source["collected_at"]
     if not isinstance(collected, str):
         raise EngineError("date_invalid")

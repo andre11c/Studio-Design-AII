@@ -11,32 +11,179 @@
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="/"><span class="brand-mark">T</span><span><strong>Teny</strong><small>STUDIO DESIGN AI</small></span></a>
-      <div class="sidebar-label">WORKSPACE</div>
-      <button class="nav-item active" type="button">Новый диалог</button>
+      <div class="sidebar-label">TENY</div>
+      <nav class="nav" aria-label="Teny">
+        <button class="nav-item" id="nav-chat" type="button" data-panel="chat">Чат</button>
+      </nav>
+      <div class="sidebar-label">ИНСТРУМЕНТЫ</div>
+      <nav class="nav" aria-label="Разделы">
+        <button class="nav-item active" id="nav-overview" type="button" data-panel="overview" aria-current="page">Обзор</button>
+        <button class="nav-item" id="nav-contrast" type="button" data-panel="contrast">Контраст</button>
+        <button class="nav-item" id="nav-history" type="button" data-panel="history">История</button>
+        <button class="nav-item" id="nav-color" type="button" data-panel="color">Цвет</button>
+      </nav>
       <div class="sidebar-label">СИСТЕМА</div>
       <a class="nav-link" href="/health" target="_blank" rel="noreferrer">Состояние API</a>
-      <div class="sidebar-footer">Experimental · {{ version }}</div>
+      <div class="sidebar-footer">Локально · {{ version }}</div>
     </aside>
     <main class="main">
-      <header class="topbar"><div><span class="status-dot"></span> Локальная среда</div><span class="model-label">Модель не подключена</span></header>
-      <section class="welcome">
+      <header class="topbar">
+        <div><span class="status-dot"></span> Локальная среда</div>
+        <span class="model-label">Модель не подключена</span>
+      </header>
+
+      <section class="panel" id="panel-overview">
         <div class="eyebrow">PROJECT STUDIO DESIGN</div>
-        <h1>Дизайн требует<br><span>системного мышления.</span></h1>
-        <p class="intro">Teny — экспериментальная AI-система, разрабатываемая для работы с направлениями дизайна.</p>
-        <div class="notice"><strong>Прототип интерфейса</strong><p>Веб-оболочка запущена, но языковая модель ещё не подключена. Отправка сообщений пока отключена.</p></div>
+        <h1>Проверка цвета<br><span>по правилам WCAG.</span></h1>
+        <p class="intro">Контраст, критерий 1.4.11 и цветовые гармонии считаются на этом компьютере. Проверки и палитры сохраняются локально. Импорт изображений и обучение не подключены.</p>
         <div class="capabilities">
-          <article><span>01</span><h2>Дизайн-знания</h2><p>Типографика, айдентика, цвет, UX/UI и другие дисциплины.</p></article>
-          <article><span>02</span><h2>Аналитические инструменты</h2><p>Отдельные вычислительные модули для проверяемых задач.</p></article>
-          <article><span>03</span><h2>Собственная модель</h2><p>Исследование и обучение собственной архитектуры и весов.</p></article>
+          <article>
+            <span>01</span>
+            <h2>Контраст</h2>
+            <p>Два HEX-цвета, коэффициент, пороги WCAG 2.2 AA и AAA, нетекстовый контраст 1.4.11 и экспорт отчёта.</p>
+            <button class="text-button" type="button" data-panel="contrast">Открыть проверку</button>
+          </article>
+          <article>
+            <span>02</span>
+            <h2>История</h2>
+            <p>Сохранённые пары остаются на диске. Запись можно открыть, экспортировать или удалить после подтверждения.</p>
+            <button class="text-button" type="button" data-panel="history">Открыть историю</button>
+          </article>
+          <article>
+            <span>03</span>
+            <h2>Цветовая студия</h2>
+            <p>RGB, HSL, гармонии и тональная шкала. Палитру можно сохранить и открыть снова.</p>
+            <button class="text-button" type="button" data-panel="color">Открыть студию</button>
+          </article>
         </div>
-        <form class="composer" id="composer">
-          <label for="prompt">Сообщение</label>
-          <div class="composer-row"><input id="prompt" type="text" placeholder="Чат станет доступен после подключения модели..." disabled><button type="submit" disabled>Отправить</button></div>
-          <small>Интерфейс-заготовка. Генерация ответов не реализована.</small>
-        </form>
       </section>
+
+      <section class="panel" id="panel-contrast" hidden>
+        <div class="eyebrow">WCAG 2.2</div>
+        <h1>Контраст</h1>
+        <p class="intro">Введите цвет текста и цвет фона. Проверка сразу записывается в историю.</p>
+        <form class="tool-form" id="contrast-form" novalidate>
+          <div class="field-grid">
+            <label class="field">
+              <span>Цвет текста</span>
+              <span class="field-row">
+                <input id="foreground" name="foreground" type="text" value="#000000" maxlength="32" spellcheck="false" autocomplete="off" required>
+                <input id="foreground-picker" type="color" value="#000000" aria-label="Палитра цвета текста">
+              </span>
+            </label>
+            <label class="field">
+              <span>Цвет фона</span>
+              <span class="field-row">
+                <input id="background" name="background" type="text" value="#FFFFFF" maxlength="32" spellcheck="false" autocomplete="off" required>
+                <input id="background-picker" type="color" value="#ffffff" aria-label="Палитра цвета фона">
+              </span>
+            </label>
+          </div>
+          <fieldset class="choice">
+            <legend>Текст для рекомендации</legend>
+            <label><input id="text-normal" type="radio" name="text_size" value="normal" checked> Обычный текст</label>
+            <label><input id="text-large" type="radio" name="text_size" value="large"> Крупный текст</label>
+          </fieldset>
+          <div class="preview" id="contrast-preview">
+            <p id="preview-text">Образец текста</p>
+            <small id="preview-caption">Предпросмотр сочетания</small>
+          </div>
+          <button class="primary" id="contrast-submit" type="submit">Проверить и сохранить</button>
+          <p class="form-error" id="contrast-error" role="alert" hidden></p>
+        </form>
+        <div class="result" id="contrast-result" hidden></div>
+      </section>
+
+      <section class="panel" id="panel-history" hidden>
+        <div class="eyebrow">STORAGE</div>
+        <h1>История проверок</h1>
+        <p class="intro">Список читается из сохранённых записей. Повреждённая запись не скрывает остальные.</p>
+        <div class="history-layout">
+          <div>
+            <button class="secondary" id="history-refresh" type="button">Обновить список</button>
+            <p class="form-error" id="history-error" role="alert" hidden></p>
+            <p class="meta" id="history-status" role="status"></p>
+            <div class="history-list" id="history-list"></div>
+          </div>
+          <div class="result" id="history-detail">
+            <p class="empty">Выберите проверку, чтобы открыть её ещё раз.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-chat" hidden>
+        <div class="chat-shell">
+          <div class="chat-toolbar">
+            <label class="chat-picker">Диалог
+              <select id="chat-conversations"></select>
+            </label>
+            <button class="secondary" id="chat-new" type="button">Новый диалог</button>
+            <button class="secondary" id="chat-clear" type="button">Очистить</button>
+            <button class="secondary" id="chat-delete" type="button">Удалить</button>
+          </div>
+          <div class="chat-log" id="chat-log" role="log" aria-live="polite">
+            <div class="chat-empty" id="chat-empty">
+              <h1>Teny</h1>
+              <p class="intro">Персональный AI-помощник в области дизайна.</p>
+              <p class="chat-status" id="chat-status" role="status">Языковая модель Teny пока находится в разработке. Обученные веса ещё не созданы. Чат подготовлен, но генерация ответов пока недоступна.</p>
+              <div class="chat-examples">
+                <button class="chat-example" type="button" data-example="Объясни принципы построения визуальной иерархии.">Объясни принципы построения визуальной иерархии.</button>
+                <button class="chat-example" type="button" data-example="Помоги разработать концепцию фирменного стиля.">Помоги разработать концепцию фирменного стиля.</button>
+                <button class="chat-example" type="button" data-example="Проанализируй композицию макета.">Проанализируй композицию макета.</button>
+                <button class="chat-example" type="button" data-example="Объясни разницу между RGB и CMYK.">Объясни разницу между RGB и CMYK.</button>
+                <button class="chat-example" type="button" data-example="Помоги подобрать типографическую пару.">Помоги подобрать типографическую пару.</button>
+              </div>
+            </div>
+            <div id="chat-messages"></div>
+          </div>
+          <p class="meta" id="chat-pending" hidden>Teny формирует ответ…</p>
+          <p class="form-error" id="chat-error" role="alert" hidden></p>
+          <form class="chat-compose" id="chat-form">
+            <label class="field chat-field">
+              <span>Сообщение</span>
+              <textarea id="chat-input" rows="3" maxlength="4000" placeholder="Напишите запрос"></textarea>
+            </label>
+            <button class="primary" id="chat-send" type="submit" disabled>Отправить</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-color" hidden>
+        <div class="eyebrow">COLOR</div>
+        <h1>Цветовая студия</h1>
+        <p class="intro">Один HEX-цвет. RGB, HSL и гармонии приходят из расчёта на сервере.</p>
+        <form class="tool-form" id="color-form" novalidate>
+          <label class="field">
+            <span>Цвет</span>
+            <span class="field-row">
+              <input id="color-hex" name="hex" type="text" value="#FF0000" maxlength="32" spellcheck="false" autocomplete="off" required>
+              <input id="color-picker" type="color" value="#ff0000" aria-label="Палитра цвета">
+            </span>
+          </label>
+          <div class="actions">
+            <button class="primary" id="color-submit" type="submit">Показать палитру</button>
+            <button class="secondary" id="palette-save" type="button">Сохранить палитру</button>
+          </div>
+          <p class="form-error" id="color-error" role="alert" hidden></p>
+        </form>
+        <div class="result" id="color-result" hidden></div>
+        <h2 class="section-title">Сохранённые палитры</h2>
+        <p class="form-error" id="palette-error" role="alert" hidden></p>
+        <div class="history-list" id="palette-list"></div>
+      </section>
+
       <footer>Independent Creative &amp; Technology Project · Project Studio Design</footer>
     </main>
+  </div>
+  <div class="dialog-backdrop" id="confirm-dialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Удалить запись?</h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button class="secondary" id="confirm-cancel" type="button">Отмена</button>
+        <button class="danger" id="confirm-accept" type="button">Удалить</button>
+      </div>
+    </div>
   </div>
   <script src="/static/js/app.js"></script>
 </body>
