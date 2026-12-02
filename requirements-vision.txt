@@ -1,0 +1,4 @@
+# Optional image measurements for vision/. The base application in
+# requirements.txt does not import these modules at startup.
+pillow==13.0.0
+numpy==2.5.4

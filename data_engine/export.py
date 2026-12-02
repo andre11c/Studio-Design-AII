@@ -6,17 +6,24 @@ bpe_tokens stays null until Teny has its own tokenizer.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from data_engine.clean import sha256_text
 from data_engine.config import EngineConfig
 from data_engine.corpus import corpus_paths, load_documents
 from data_engine.errors import EngineError
+from data_engine.integrity import recover_corpus
 from data_engine.storage import read_jsonl, write_json_atomic, write_jsonl_atomic
 
 
-def refresh_derived(root: Path, config: EngineConfig) -> dict:
+def refresh_derived(
+    root: Path,
+    config: EngineConfig,
+    logger: logging.Logger | None = None,
+) -> dict:
     """Rewrite the train export and the statistics report from stored documents."""
+    recover_corpus(root, config, logger)
     documents = load_documents(root)
     _assert_assignments_match(root, documents)
     export_train(root, documents)
@@ -26,16 +33,24 @@ def refresh_derived(root: Path, config: EngineConfig) -> dict:
 
 
 def export_train(root: Path, documents: list[dict] | None = None) -> Path:
-    """Write tokenizer/train.jsonl containing only split=train."""
+    """Write tokenizer/train.jsonl from train rows that cannot leak into test.
+
+    Stored splits are not rewritten. A holdout id, its normalized text, a
+    near-duplicate, a sibling from the same source group, and a document
+    without confirmed provenance stay out of this file.
+    """
     documents = load_documents(root) if documents is None else documents
     validation_ids = {item["doc_id"] for item in documents if item["split"] == "validation"}
     validation_hashes = {sha256_text(item["text"]) for item in documents if item["split"] == "validation"}
+    withheld = _withheld_from_tokenizer(root, documents)
     rows = []
     for item in documents:
         if item["split"] != "train":
             continue
         if item["doc_id"] in validation_ids or sha256_text(item["text"]) in validation_hashes:
             raise EngineError("validation_leak", item["doc_id"])
+        if item["doc_id"] in withheld:
+            continue
         rows.append(
             {
                 "doc_id": item["doc_id"],
@@ -87,6 +102,59 @@ def build_stats(root: Path, documents: list[dict], config: EngineConfig) -> dict
         "pretokens": {"method": "unicode_words_v1", **pretokens},
         "words": word_counts,
     }
+
+
+def _withheld_from_tokenizer(root: Path, documents: list[dict]) -> set[str]:
+    from data_engine.provenance import training_eligible
+    from data_engine.simhash import is_near_duplicate, simhash
+    from language.corpus import holdout_path, read_holdout_ids
+
+    path = holdout_path(root)
+    selected = read_holdout_ids(path) if path.is_file() else set()
+    held = [item for item in documents if item.get("doc_id") in selected]
+    held_groups = {
+        item.get("source", {}).get("group")
+        for item in held
+        if isinstance(item.get("source"), dict) and isinstance(item["source"].get("group"), str) and item["source"].get("group")
+    }
+    held_hashes = {sha256_text(item.get("text", "")) for item in held if isinstance(item.get("text"), str)}
+    bits, shingle, threshold = _near_settings(root)
+    held_prints = [simhash(item["text"], bits, shingle) for item in held if isinstance(item.get("text"), str)]
+    validation_prints = [
+        simhash(item["text"], bits, shingle)
+        for item in documents
+        if item.get("split") == "validation" and isinstance(item.get("text"), str)
+    ]
+    withheld = set(selected)
+    for item in documents:
+        doc_id = item.get("doc_id")
+        if not isinstance(doc_id, str) or item.get("split") != "train":
+            continue
+        text = item.get("text") if isinstance(item.get("text"), str) else ""
+        group = item.get("source", {}).get("group") if isinstance(item.get("source"), dict) else ""
+        fingerprint = simhash(text, bits, shingle) if text else 0
+        close_to_holdout = any(is_near_duplicate(fingerprint, other, threshold) for other in held_prints)
+        close_to_validation = any(is_near_duplicate(fingerprint, other, threshold) for other in validation_prints)
+        if (
+            doc_id in selected
+            or sha256_text(text) in held_hashes
+            or group in held_groups
+            or close_to_holdout
+            or close_to_validation
+            or not training_eligible(item)
+        ):
+            withheld.add(doc_id)
+    return withheld
+
+
+def _near_settings(root: Path) -> tuple[int, int, int]:
+    from data_engine.config import load_config
+
+    try:
+        config = load_config(root)
+    except (OSError, ValueError):
+        return (64, 5, 3)
+    return (config.simhash_bits, config.simhash_shingle_size, config.simhash_hamming_threshold)
 
 
 def _assert_assignments_match(root: Path, documents: list[dict]) -> None:

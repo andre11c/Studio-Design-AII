@@ -5,15 +5,16 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
-from data_engine.clean import PRETOKEN_METHOD, doc_id_for, normalize_text, sha256_bytes, words
+from data_engine.clean import doc_id_for, normalize_text, sha256_bytes
 from data_engine.config import EngineConfig
 from data_engine.corpus import corpus_paths, document_path, linked_groups, load_documents
 from data_engine.errors import EngineError, FileConflict
+from data_engine.integrity import recover_corpus
 from data_engine.language import check_language
 from data_engine.license import check_license
+from data_engine.records import document_record, utc_now
 from data_engine.schema import load_sidecar, validate_sidecar
 from data_engine.simhash import simhash
 from data_engine.split import Member, decide
@@ -44,10 +45,11 @@ def ingest_file(
     sidecar_bytes = sidecar_path.read_bytes()
     raw_sha256 = sha256_bytes(raw)
     with corpus_lock(root):
+        recover_corpus(root, config, log)
         result = _ingest_locked(root, raw, sidecar_bytes, raw_sha256, config, log)
         from data_engine.export import refresh_derived
 
-        refresh_derived(root, config)
+        refresh_derived(root, config, log)
     log.info(
         "ingest status=%s reason=%s raw_sha256=%s doc_id=%s split=%s",
         result.status,
@@ -119,7 +121,7 @@ def _ingest_locked(
         log.info("quarantine reason=split_conflict raw_sha256=%s", raw_sha256)
         return IngestResult("quarantine", "split_conflict", doc_id, raw_sha256, "")
 
-    record = _document_record(
+    record = document_record(
         doc_id, raw_sha256, normalized, sidecar, fingerprint, decision.split, decision.cluster_key, config
     )
     payload = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -173,7 +175,7 @@ def _record_duplicate(
         paths["duplicates"],
         {
             "doc_id": existing.doc_id,
-            "ingested_at": _now(),
+            "ingested_at": utc_now(),
             "license": sidecar["license"].get("spdx", ""),
             "raw_sha256": raw_sha256,
             "source_group": group,
@@ -213,64 +215,13 @@ def _members(root: Path, config: EngineConfig) -> list[Member]:
     return members
 
 
-def _document_record(
-    doc_id: str,
-    raw_sha256: str,
-    text: str,
-    sidecar: dict,
-    fingerprint: int,
-    split: str,
-    cluster_key: str,
-    config: EngineConfig,
-) -> dict:
-    license_block = sidecar["license"]
-    token_count = len(words(text))
-    return {
-        "bpe_token_count": None,
-        "char_count": len(text),
-        "cluster_key": cluster_key,
-        "doc_id": doc_id,
-        "domain": sidecar["domain"],
-        "ingested_at": _now(),
-        "language": sidecar["language"],
-        "license": {
-            "conditions_accepted": license_block.get("conditions_accepted") is True,
-            "distribution_attested": license_block.get("distribution_attested") is True,
-            "holder": license_block.get("holder"),
-            "material_kind": license_block.get("material_kind"),
-            "note": license_block.get("note") if isinstance(license_block.get("note"), str) else "",
-            "original_work": license_block.get("original_work") is True,
-            "spdx": license_block.get("spdx"),
-        },
-        "pipeline_version": config.pipeline_version,
-        "pretoken_count": token_count,
-        "pretoken_method": PRETOKEN_METHOD,
-        "raw_sha256": raw_sha256,
-        "simhash": f"{fingerprint:016x}",
-        "simhash_bits": config.simhash_bits,
-        "source": {
-            "collected_at": sidecar["source"]["collected_at"],
-            "group": sidecar["source"]["group"],
-            "origin": "manual",
-            "title": sidecar["source"]["title"],
-        },
-        "split": split,
-        "text": text,
-        "word_count": token_count,
-    }
-
-
 def _quarantine(root: Path, reason: str, raw_sha256: str, detail: str) -> None:
     append_jsonl(
         corpus_paths(root)["quarantine"],
         {
             "detail": detail,
-            "ingested_at": _now(),
+            "ingested_at": utc_now(),
             "raw_sha256": raw_sha256,
             "reason": reason,
         },
     )
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

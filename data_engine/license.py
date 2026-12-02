@@ -1,9 +1,13 @@
 """License gate.
 
-Creative Commons identifiers are accepted for design texts. MIT and
-Apache-2.0 are accepted only for software and its documentation when the
-operator attests that the work is actually distributed under that license.
-The internal Project Studio Design license has its own conditions.
+Creative Commons identifiers are accepted into storage. MIT and Apache-2.0
+are accepted only for software and its documentation when the operator
+attests that the work is actually distributed under that license. The
+internal Project Studio Design license has its own conditions.
+
+Passing this gate is not permission to train. CC-BY and CC-BY-SA still need
+an author, a license URL, the attribution text, and a source reference.
+`data_engine.provenance.training_eligible` is that second check.
 """
 
 from __future__ import annotations

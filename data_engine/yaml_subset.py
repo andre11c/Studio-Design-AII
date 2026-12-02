@@ -1,8 +1,8 @@
-"""A small YAML subset reader for the Data Engine config.
+"""A small YAML subset reader.
 
-Supported syntax: comments, scalar mappings, and lists of scalars. Tabs are
-rejected. The reader does not fetch anything and does not implement the full
-YAML specification.
+Supported syntax: comments, scalar mappings, nested mappings, and lists of
+scalars. Tabs are rejected. The reader does not fetch anything and does not
+implement the full YAML specification.
 """
 
 from __future__ import annotations
@@ -17,44 +17,18 @@ class YamlSubsetError(ValueError):
 def loads(text: str) -> dict:
     """Parse a YAML subset document into a dictionary."""
     lines = text.splitlines()
-    root: dict = {}
-    index = 0
-    while index < len(lines):
-        raw = lines[index]
+    for index, raw in enumerate(lines):
         if "\t" in raw:
             raise YamlSubsetError(f"tabs are not allowed, line {index + 1}")
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            index += 1
-            continue
+    parsed, next_index = _parse_mapping(lines, 0, 0)
+    while next_index < len(lines) and _is_ignorable(lines[next_index]):
+        next_index += 1
+    if next_index < len(lines):
+        raw = lines[next_index]
         if raw.startswith(" "):
-            raise YamlSubsetError(f"unexpected indent, line {index + 1}")
-        key, value, has_value = _split_key(raw, index)
-        if key in root:
-            raise YamlSubsetError(f"duplicate key {key}, line {index + 1}")
-        if not has_value:
-            items: list = []
-            index += 1
-            while index < len(lines):
-                item_line = lines[index]
-                if "\t" in item_line:
-                    raise YamlSubsetError(f"tabs are not allowed, line {index + 1}")
-                item_stripped = item_line.strip()
-                if not item_stripped or item_stripped.startswith("#"):
-                    index += 1
-                    continue
-                if item_stripped.startswith("- "):
-                    if not item_line.startswith("  "):
-                        raise YamlSubsetError(f"list items must be indented, line {index + 1}")
-                    items.append(parse_scalar(_strip_comment(item_stripped[2:]).strip(), index))
-                    index += 1
-                    continue
-                break
-            root[key] = items
-            continue
-        root[key] = parse_scalar(value, index)
-        index += 1
-    return root
+            raise YamlSubsetError(f"unexpected indent, line {next_index + 1}")
+        raise YamlSubsetError(f"missing colon, line {next_index + 1}")
+    return parsed
 
 
 def parse_scalar(token: str, line_index: int = 0):
@@ -73,6 +47,81 @@ def parse_scalar(token: str, line_index: int = 0):
     if re.fullmatch(r"[+-]?(?:\d+\.\d+|\d+\.|\.\d+)", token):
         return float(token)
     return token
+
+
+def _parse_mapping(lines: list[str], index: int, indent: int) -> tuple[dict, int]:
+    result: dict = {}
+    while index < len(lines):
+        raw = lines[index]
+        if _is_ignorable(raw):
+            index += 1
+            continue
+        current = _indent_of(raw)
+        if current < indent:
+            break
+        if current > indent:
+            raise YamlSubsetError(f"unexpected indent, line {index + 1}")
+        stripped = raw.strip()
+        if stripped.startswith("- "):
+            break
+        key, value, has_value = _split_key(stripped, index)
+        if key in result:
+            raise YamlSubsetError(f"duplicate key {key}, line {index + 1}")
+        index += 1
+        if has_value:
+            result[key] = parse_scalar(value, index - 1)
+            continue
+        look = index
+        while look < len(lines) and _is_ignorable(lines[look]):
+            look += 1
+        if look < len(lines) and lines[look].strip().startswith("- ") and _indent_of(lines[look]) <= indent:
+            raise YamlSubsetError(f"list items must be indented, line {look + 1}")
+        if look >= len(lines) or _indent_of(lines[look]) <= indent:
+            result[key] = []
+            index = look
+            continue
+        child_indent = _indent_of(lines[look])
+        if child_indent < indent + 2:
+            raise YamlSubsetError(f"unexpected indent, line {look + 1}")
+        if lines[look].strip().startswith("- "):
+            items, index = _parse_list(lines, look, child_indent)
+            result[key] = items
+            continue
+        nested, index = _parse_mapping(lines, look, child_indent)
+        result[key] = nested
+    return result, index
+
+
+def _parse_list(lines: list[str], index: int, indent: int) -> tuple[list, int]:
+    if indent < 2:
+        raise YamlSubsetError(f"list items must be indented, line {index + 1}")
+    items: list = []
+    while index < len(lines):
+        raw = lines[index]
+        if _is_ignorable(raw):
+            index += 1
+            continue
+        current = _indent_of(raw)
+        if current < indent:
+            break
+        if current != indent:
+            raise YamlSubsetError(f"unexpected indent, line {index + 1}")
+        stripped = raw.strip()
+        if not stripped.startswith("- "):
+            break
+        token = _strip_comment(stripped[2:]).strip()
+        items.append(parse_scalar(token, index))
+        index += 1
+    return items, index
+
+
+def _is_ignorable(raw: str) -> bool:
+    stripped = raw.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _indent_of(raw: str) -> int:
+    return len(raw) - len(raw.lstrip(" "))
 
 
 def _split_key(raw: str, index: int) -> tuple[str, str, bool]:

@@ -391,6 +391,7 @@ class IsolationTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("accepted", completed.stdout)
