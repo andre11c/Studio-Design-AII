@@ -371,6 +371,66 @@ class DurableWriteTests(unittest.TestCase):
             self.assertEqual(caught.exception.reason, "layout_symlink")
             self.assertEqual(list(target.iterdir()), [])
 
+    def test_windows_junction_does_not_redirect_a_layout_directory(self) -> None:
+        import stat as stat_module
+        from types import SimpleNamespace
+
+        from data_engine.corpus import _stat_is_junction, layout_dir, walk_files
+        from data_engine.storage import _mkdir
+
+        reparse = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        directory = getattr(stat_module, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+        junction = SimpleNamespace(
+            st_mode=stat_module.S_IFDIR,
+            st_file_attributes=directory | reparse,
+            st_reparse_tag=getattr(stat_module, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        )
+        ordinary = SimpleNamespace(
+            st_mode=stat_module.S_IFDIR,
+            st_file_attributes=directory,
+            st_reparse_tag=0,
+        )
+        link = SimpleNamespace(st_mode=stat_module.S_IFLNK, st_file_attributes=reparse, st_reparse_tag=0)
+        self.assertTrue(_stat_is_junction(junction))
+        self.assertFalse(_stat_is_junction(ordinary))
+        self.assertFalse(_stat_is_junction(link))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            nested = base / "nested"
+            elsewhere = nested / "datasets" / "elsewhere"
+            elsewhere.mkdir(parents=True)
+            secret = elsewhere / "keep.partial"
+            secret.write_bytes(b"secret")
+
+            def elsewhere_junction(path: Path) -> bool:
+                return Path(path).name == "elsewhere"
+
+            with patch("data_engine.corpus.is_junction", side_effect=elsewhere_junction):
+                self.assertEqual(walk_files(nested / "datasets", ".partial"), [])
+                report = recover(nested)
+            self.assertEqual(report.removed_partials, 0)
+            self.assertEqual(secret.read_bytes(), b"secret")
+
+            planted = base / "planted"
+            (planted / "datasets" / "raw").mkdir(parents=True)
+
+            def blobs_junction(path: Path) -> bool:
+                return Path(path).name == "blobs"
+
+            with patch("data_engine.corpus.is_junction", side_effect=blobs_junction):
+                with self.assertRaises(EngineError) as caught:
+                    layout_dir(planted, "datasets", "raw", "blobs")
+            self.assertEqual(caught.exception.reason, "layout_symlink")
+
+            folder = base / "folder"
+            folder.mkdir()
+            with patch("data_engine.storage.is_junction", return_value=True):
+                with self.assertRaises(EngineError) as caught:
+                    _mkdir(folder)
+            self.assertEqual(caught.exception.reason, "layout_symlink")
+            self.assertTrue(folder.is_dir())
+
 
 class CrashGapTests(CorpusCase):
     def test_each_gap_between_writes_is_finished_from_a_consistent_commit(self) -> None:

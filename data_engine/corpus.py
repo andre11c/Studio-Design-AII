@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 
 from data_engine.clean import doc_id_filename, is_sha256_hex
@@ -24,7 +25,7 @@ def layout_dir(root: Path, *parts: str) -> Path:
             raise EngineError("layout_symlink", "/".join(parts))
         walked.append(part)
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() or is_junction(current):
             raise EngineError("layout_symlink", "/".join(walked))
         if current.exists() and not current.is_dir():
             raise EngineError("layout_not_directory", "/".join(walked))
@@ -77,7 +78,7 @@ def _direct_child(folder: Path, name: str) -> Path:
     """Return folder/name only when name is a single path component."""
     if not name or name != Path(name).name or name in {".", ".."}:
         raise ValueError("path escapes its directory")
-    if folder.is_symlink():
+    if folder.is_symlink() or is_junction(folder):
         raise EngineError("layout_symlink", folder.name)
     path = folder / name
     if path.is_symlink() or path.resolve().parent != folder.resolve():
@@ -85,13 +86,37 @@ def _direct_child(folder: Path, name: str) -> Path:
     return path
 
 
+def is_junction(path: Path) -> bool:
+    """True for a Windows directory junction. A symlink is reported separately."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return _stat_is_junction(info)
+
+
+def _stat_is_junction(info: os.stat_result) -> bool:
+    """A directory reparse point that Path.is_symlink does not report."""
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    attributes = getattr(info, "st_file_attributes", 0) or 0
+    tag = getattr(info, "st_reparse_tag", 0) or 0
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if not tag and not (attributes & reparse):
+        return False
+    directory = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
+    return bool(attributes & directory) or stat.S_ISDIR(info.st_mode)
+
+
 def walk_files(directory: Path, suffix: str) -> list[Path]:
-    """Files under a real directory. A directory symlink is not entered."""
-    if directory.is_symlink() or not directory.is_dir():
+    """Files under a real directory. A directory symlink or junction is not entered."""
+    if directory.is_symlink() or is_junction(directory) or not directory.is_dir():
         return []
     found: list[Path] = []
     for entry in os.scandir(directory):
         path = Path(entry.path)
+        if is_junction(path):
+            continue
         if entry.is_symlink():
             if entry.name.endswith(suffix):
                 found.append(path)
