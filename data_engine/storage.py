@@ -105,7 +105,11 @@ def inspect_jsonl(path: Path) -> tuple[list[dict], list[str]]:
 
 
 def repair_torn_jsonl(path: Path) -> bool:
-    """Drop only a trailing partial line. A damaged earlier line is left in place."""
+    """Drop only a trailing partial line. A damaged earlier line is left in place.
+
+    The repaired bytes are published with a replace, so a crash while writing
+    the temporary file leaves the previous journal unchanged.
+    """
     if not path.exists():
         return False
     data = path.read_bytes()
@@ -115,11 +119,10 @@ def repair_torn_jsonl(path: Path) -> bool:
     try:
         json.loads(tail.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        path.write_bytes(head + separator if separator else b"")
-        _fsync_file(path)
-        return True
-    path.write_bytes(data + b"\n")
-    _fsync_file(path)
+        repaired = head + separator if separator else b""
+    else:
+        repaired = data + b"\n"
+    _replace_atomic(path, repaired)
     return True
 
 
@@ -200,7 +203,7 @@ def _publish(path: Path, data: bytes, replace_existing: bool) -> None:
 
 def _write_temp(path: Path, data: bytes) -> Path:
     temporary = path.with_name(path.name + ".partial")
-    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | _binary_flag(), 0o644)
     try:
         view = memoryview(data)
         while view:
@@ -226,6 +229,11 @@ def _discard_partial(path: Path) -> None:
     partial = path.with_name(path.name + ".partial")
     if partial.exists() and path.exists() and partial.read_bytes() == path.read_bytes():
         partial.unlink()
+
+
+def _binary_flag() -> int:
+    """Windows translates newlines unless the file is opened with O_BINARY."""
+    return getattr(os, "O_BINARY", 0)
 
 
 def _fsync_file(path: Path) -> None:

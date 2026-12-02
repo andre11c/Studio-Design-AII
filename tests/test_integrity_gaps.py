@@ -18,7 +18,15 @@ from data_engine.config import load_config
 from data_engine.correct import correct_metadata
 from data_engine.corpus import corpus_paths, document_path
 from data_engine.recover import commit_is_consistent, recover
-from data_engine.storage import _fsync_dir, append_jsonl, read_jsonl, write_json_atomic
+from data_engine.storage import (
+    _binary_flag,
+    _fsync_dir,
+    _write_temp,
+    append_jsonl,
+    read_jsonl,
+    repair_torn_jsonl,
+    write_json_atomic,
+)
 from tests.test_data_engine import CorpusCase, far_text
 
 
@@ -58,6 +66,53 @@ class DirectorySyncTests(unittest.TestCase):
             append_jsonl(journal, {"doc_id": "sha256:" + "cd" * 32, "split": "validation"})
             self.assertEqual(len(read_jsonl(journal)), 2)
             self.assertEqual(again[0]["doc_id"], read_jsonl(journal)[0]["doc_id"])
+
+
+class DurableWriteTests(unittest.TestCase):
+    def test_partial_write_keeps_newline_bytes_and_requests_binary_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "document.json"
+            data = b'{"text":"a\\nb"}\r\n'
+            self.assertEqual(_write_temp(target, data).read_bytes(), data)
+            captured: list[int] = []
+            real_open = os.open
+            injected = not hasattr(os, "O_BINARY")
+            binary = 0x8000 if injected else os.O_BINARY
+
+            def spy(path, flags, mode=0o777, *args, **kwargs):
+                if str(path).endswith(".partial"):
+                    captured.append(flags)
+                call_flags = flags & ~binary if injected else flags
+                return real_open(path, call_flags, mode, *args, **kwargs)
+
+            with patch("data_engine.storage.os.O_BINARY", binary, create=True):
+                with patch("data_engine.storage.os.open", side_effect=spy):
+                    written = _write_temp(target, data)
+            self.assertEqual(written.read_bytes(), data)
+            self.assertTrue(captured)
+            self.assertEqual(captured[0] & binary, binary)
+            self.assertEqual(_binary_flag() & binary, 0 if injected else binary)
+
+    def test_failed_journal_repair_keeps_every_complete_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = Path(temporary) / "corrections.jsonl"
+            complete = b'{"doc_id":"sha256:' + b"ab" * 32 + b'","field":"source.title"}\n'
+            torn = complete + b'{"doc_id":"sha'
+            journal.write_bytes(torn)
+            with patch("data_engine.storage.os.replace", side_effect=OSError("crash before replace")):
+                with self.assertRaises(OSError):
+                    repair_torn_jsonl(journal)
+            self.assertEqual(journal.read_bytes(), torn)
+            self.assertTrue(repair_torn_jsonl(journal))
+            self.assertEqual(journal.read_bytes(), complete)
+            missing_newline = complete.rstrip(b"\n")
+            journal.write_bytes(missing_newline)
+            with patch("data_engine.storage.os.replace", side_effect=OSError("crash before replace")):
+                with self.assertRaises(OSError):
+                    repair_torn_jsonl(journal)
+            self.assertEqual(journal.read_bytes(), missing_newline)
+            self.assertTrue(repair_torn_jsonl(journal))
+            self.assertEqual(journal.read_bytes(), complete)
 
 
 class CrashGapTests(CorpusCase):
