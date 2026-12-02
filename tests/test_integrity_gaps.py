@@ -114,6 +114,40 @@ class DurableWriteTests(unittest.TestCase):
             self.assertTrue(repair_torn_jsonl(journal))
             self.assertEqual(journal.read_bytes(), complete)
 
+    def test_partial_symlink_is_removed_instead_of_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside = base / "outside.txt"
+            outside.write_bytes(b"keep\n")
+            folder = base / "corpus"
+            folder.mkdir()
+            journal = folder / "corrections.jsonl"
+            journal.write_bytes(b'{"ok":true}\n{"torn"')
+            partial = journal.with_name(journal.name + ".partial")
+            try:
+                partial.symlink_to(outside)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            self.assertTrue(repair_torn_jsonl(journal))
+            self.assertEqual(outside.read_bytes(), b"keep\n")
+            self.assertFalse(journal.is_symlink())
+            self.assertEqual(journal.read_bytes(), b'{"ok":true}\n')
+            self.assertFalse(partial.exists())
+            partial.write_bytes(b"old")
+            written = _write_temp(journal, b"new\n")
+            self.assertFalse(written.is_symlink())
+            self.assertEqual(written.read_bytes(), b"new\n")
+
+            root = base / "root"
+            blobs = root / "datasets" / "raw" / "blobs"
+            blobs.mkdir(parents=True)
+            planted = blobs / ("ab" * 32 + ".partial")
+            planted.symlink_to(outside)
+            recover(root)
+            self.assertFalse(planted.exists())
+            self.assertFalse((blobs / ("ab" * 32)).exists())
+            self.assertEqual(outside.read_bytes(), b"keep\n")
+
 
 class CrashGapTests(CorpusCase):
     def test_each_gap_between_writes_is_finished_from_a_consistent_commit(self) -> None:

@@ -203,7 +203,7 @@ def _publish(path: Path, data: bytes, replace_existing: bool) -> None:
 
 def _write_temp(path: Path, data: bytes) -> Path:
     temporary = path.with_name(path.name + ".partial")
-    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | _binary_flag(), 0o644)
+    fd = _open_partial(temporary)
     try:
         view = memoryview(data)
         while view:
@@ -214,6 +214,27 @@ def _write_temp(path: Path, data: bytes) -> Path:
         os.close(fd)
     _fsync_dir(path.parent)
     return temporary
+
+
+def _open_partial(temporary: Path) -> int:
+    """Open a regular temporary file. An existing symlink is removed, not followed."""
+    create = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _binary_flag() | _nofollow_flag()
+    truncate = os.O_TRUNC | os.O_WRONLY | _binary_flag() | _nofollow_flag()
+    for _ in range(2):
+        try:
+            return os.open(temporary, create, 0o644)
+        except FileExistsError:
+            if temporary.is_symlink():
+                temporary.unlink()
+                continue
+            try:
+                return os.open(temporary, truncate, 0o644)
+            except OSError:
+                if temporary.is_symlink():
+                    temporary.unlink()
+                    continue
+                raise
+    raise OSError("partial path is not a regular file")
 
 
 def _replace_atomic(path: Path, data: bytes) -> None:
@@ -227,13 +248,21 @@ def _replace_atomic(path: Path, data: bytes) -> None:
 
 def _discard_partial(path: Path) -> None:
     partial = path.with_name(path.name + ".partial")
-    if partial.exists() and path.exists() and partial.read_bytes() == path.read_bytes():
+    if partial.is_symlink():
+        partial.unlink()
+        return
+    if partial.is_file() and path.is_file() and not path.is_symlink() and partial.read_bytes() == path.read_bytes():
         partial.unlink()
 
 
 def _binary_flag() -> int:
     """Windows translates newlines unless the file is opened with O_BINARY."""
     return getattr(os, "O_BINARY", 0)
+
+
+def _nofollow_flag() -> int:
+    """Refuse to open a symlink where the platform can say so."""
+    return getattr(os, "O_NOFOLLOW", 0)
 
 
 def _fsync_file(path: Path) -> None:

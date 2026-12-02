@@ -310,6 +310,10 @@ def _recover_partials(root: Path) -> tuple[int, int]:
     removed = 0
     repaired = 0
     for partial in sorted(datasets.rglob("*.partial")):
+        if partial.is_symlink():
+            partial.unlink()
+            removed += 1
+            continue
         if not partial.is_file():
             continue
         data = partial.read_bytes()
