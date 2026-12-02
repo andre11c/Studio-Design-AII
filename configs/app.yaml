@@ -1,0 +1,10 @@
+app:
+  name: Teny
+  version: 0.1.0
+  host: 127.0.0.1
+  port: 8000
+  mode: local
+model:
+  enabled: false
+  checkpoint: null
+  tokenizer: null

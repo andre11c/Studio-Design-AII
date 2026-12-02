@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+
+# Данные и обученные веса не добавлять в Git без необходимости
+datasets/raw/*
+datasets/processed/*
+training/checkpoints/*
+storage/*
+logs/*
+experiments/*
+!datasets/raw/.gitkeep
+!datasets/processed/.gitkeep
+!training/checkpoints/.gitkeep
+!storage/.gitkeep
+!logs/.gitkeep
+!experiments/.gitkeep

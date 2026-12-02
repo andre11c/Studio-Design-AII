@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7fa">
+  <title>Teny — Studio Design AI</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/"><span class="brand-mark">T</span><span><strong>Teny</strong><small>STUDIO DESIGN AI</small></span></a>
+      <div class="sidebar-label">WORKSPACE</div>
+      <button class="nav-item active" type="button">Новый диалог</button>
+      <div class="sidebar-label">СИСТЕМА</div>
+      <a class="nav-link" href="/health" target="_blank" rel="noreferrer">Состояние API</a>
+      <div class="sidebar-footer">Experimental · {{ version }}</div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><div><span class="status-dot"></span> Локальная среда</div><span class="model-label">Модель не подключена</span></header>
+      <section class="welcome">
+        <div class="eyebrow">PROJECT STUDIO DESIGN</div>
+        <h1>Дизайн требует<br><span>системного мышления.</span></h1>
+        <p class="intro">Teny — экспериментальная AI-система, разрабатываемая для работы с направлениями дизайна.</p>
+        <div class="notice"><strong>Прототип интерфейса</strong><p>Веб-оболочка запущена, но языковая модель ещё не подключена. Отправка сообщений пока отключена.</p></div>
+        <div class="capabilities">
+          <article><span>01</span><h2>Дизайн-знания</h2><p>Типографика, айдентика, цвет, UX/UI и другие дисциплины.</p></article>
+          <article><span>02</span><h2>Аналитические инструменты</h2><p>Отдельные вычислительные модули для проверяемых задач.</p></article>
+          <article><span>03</span><h2>Собственная модель</h2><p>Исследование и обучение собственной архитектуры и весов.</p></article>
+        </div>
+        <form class="composer" id="composer">
+          <label for="prompt">Сообщение</label>
+          <div class="composer-row"><input id="prompt" type="text" placeholder="Чат станет доступен после подключения модели..." disabled><button type="submit" disabled>Отправить</button></div>
+          <small>Интерфейс-заготовка. Генерация ответов не реализована.</small>
+        </form>
+      </section>
+      <footer>Independent Creative &amp; Technology Project · Project Studio Design</footer>
+    </main>
+  </div>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
