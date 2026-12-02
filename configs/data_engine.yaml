@@ -1,0 +1,21 @@
+pipeline_version: data-engine-0.1
+min_chars: 200
+validation_ratio: 0.1
+validation_modulus: 1000
+split_salt: teny-data-engine-0.1
+simhash_bits: 64
+simhash_shingle_size: 5
+simhash_hamming_threshold: 3
+language_script_ratio_min: 0.6
+creative_commons:
+  - CC0-1.0
+  - CC-BY-4.0
+  - CC-BY-SA-4.0
+software_licenses:
+  - MIT
+  - Apache-2.0
+software_material_kinds:
+  - software
+  - software_documentation
+internal_license: project-studio-design-internal
+internal_holder: Project Studio Design
