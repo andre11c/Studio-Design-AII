@@ -10,14 +10,15 @@ from pathlib import Path
 
 from data_engine.clean import sha256_text
 from data_engine.config import EngineConfig
-from data_engine.corpus import corpus_paths, load_documents
+from data_engine.corpus import corpus_paths
+from data_engine.correct import effective_documents
 from data_engine.errors import EngineError
 from data_engine.storage import read_jsonl, write_json_atomic, write_jsonl_atomic
 
 
 def refresh_derived(root: Path, config: EngineConfig) -> dict:
     """Rewrite the train export and the statistics report from stored documents."""
-    documents = load_documents(root)
+    documents = effective_documents(root)
     _assert_assignments_match(root, documents)
     export_train(root, documents)
     report = build_stats(root, documents, config)
@@ -27,7 +28,7 @@ def refresh_derived(root: Path, config: EngineConfig) -> dict:
 
 def export_train(root: Path, documents: list[dict] | None = None) -> Path:
     """Write tokenizer/train.jsonl containing only split=train."""
-    documents = load_documents(root) if documents is None else documents
+    documents = effective_documents(root) if documents is None else documents
     validation_ids = {item["doc_id"] for item in documents if item["split"] == "validation"}
     validation_hashes = {sha256_text(item["text"]) for item in documents if item["split"] == "validation"}
     rows = []

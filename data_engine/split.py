@@ -114,3 +114,8 @@ def _clusters(members: list[Member], config: EngineConfig) -> list[list[Member]]
     for member in members:
         grouped.setdefault(union.find(member.doc_id), []).append(member)
     return list(grouped.values())
+
+
+def member_clusters(members: list[Member], config: EngineConfig) -> list[list[Member]]:
+    """Public view of the same clusters used for split assignment."""
+    return _clusters(members, config)

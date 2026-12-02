@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from data_engine.clean import doc_id_filename
+from data_engine.errors import EngineError
 
 
 def corpus_paths(root: Path) -> dict[str, Path]:
@@ -19,6 +20,8 @@ def corpus_paths(root: Path) -> dict[str, Path]:
         "duplicates": processed / "duplicates.jsonl",
         "quarantine": processed / "quarantine.jsonl",
         "assignments": processed / "splits" / "assignments.jsonl",
+        "corrections": processed / "corrections.jsonl",
+        "commits": processed / "commits",
         "train_export": processed / "tokenizer" / "train.jsonl",
         "stats": processed / "reports" / "corpus_stats.json",
     }
@@ -31,13 +34,25 @@ def document_path(root: Path, doc_id: str) -> Path:
 
 def load_documents(root: Path) -> list[dict]:
     """Read every stored document. Order is by filename."""
+    documents = []
+    for path in _document_files(root):
+        try:
+            documents.append(json.loads(path.read_text(encoding="utf-8")))
+        except json.JSONDecodeError as exc:
+            raise EngineError("unreadable_document", path.name) from exc
+    return documents
+
+
+def iter_document_files(root: Path) -> list[Path]:
+    """Document JSON paths, excluding incomplete temporary files."""
+    return _document_files(root)
+
+
+def _document_files(root: Path) -> list[Path]:
     folder = corpus_paths(root)["documents"]
     if not folder.exists():
         return []
-    documents = []
-    for path in sorted(folder.glob("*.json")):
-        documents.append(json.loads(path.read_text(encoding="utf-8")))
-    return documents
+    return sorted(path for path in folder.glob("*.json") if path.is_file())
 
 
 def linked_groups(root: Path) -> dict[str, set[str]]:

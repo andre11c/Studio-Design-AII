@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from data_engine.clean import PRETOKEN_METHOD, doc_id_for, normalize_text, sha256_bytes, words
 from data_engine.config import EngineConfig
-from data_engine.corpus import corpus_paths, document_path, linked_groups, load_documents
+from data_engine.corpus import corpus_paths, linked_groups
 from data_engine.errors import EngineError, FileConflict
 from data_engine.language import check_language
 from data_engine.license import check_license
@@ -44,6 +43,9 @@ def ingest_file(
     sidecar_bytes = sidecar_path.read_bytes()
     raw_sha256 = sha256_bytes(raw)
     with corpus_lock(root):
+        from data_engine.recover import recover_unlocked
+
+        recover_unlocked(root)
         result = _ingest_locked(root, raw, sidecar_bytes, raw_sha256, config, log)
         from data_engine.export import refresh_derived
 
@@ -69,7 +71,7 @@ def _ingest_locked(
 ) -> IngestResult:
     paths = corpus_paths(root)
     try:
-        write_once_bytes(paths["blobs"] / raw_sha256, raw)
+        write_once_bytes(paths["blobs"] / raw_sha256, raw, expected_hash=raw_sha256)
     except FileConflict:
         _quarantine(root, "file_conflict", raw_sha256, "blob")
         return IngestResult("quarantine", "file_conflict", "", raw_sha256, "")
@@ -122,30 +124,9 @@ def _ingest_locked(
     record = _document_record(
         doc_id, raw_sha256, normalized, sidecar, fingerprint, decision.split, decision.cluster_key, config
     )
-    payload = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    write_once_bytes(document_path(root, doc_id), payload.encode("utf-8"))
-    ingested_at = record["ingested_at"]
-    append_jsonl(
-        paths["manifest"],
-        {
-            "doc_id": doc_id,
-            "domain": record["domain"],
-            "ingested_at": ingested_at,
-            "language": record["language"],
-            "raw_sha256": raw_sha256,
-            "split": decision.split,
-        },
-    )
-    append_jsonl(
-        paths["assignments"],
-        {
-            "assigned_at": ingested_at,
-            "cluster_key": decision.cluster_key,
-            "doc_id": doc_id,
-            "reason": decision.reason,
-            "split": decision.split,
-        },
-    )
+    from data_engine.recover import publish_admission
+
+    publish_admission(root, record, decision.reason)
     return IngestResult("accepted", decision.reason, doc_id, raw_sha256, decision.split)
 
 
@@ -193,9 +174,11 @@ def _raw_already_recorded(root: Path, raw_sha256: str) -> bool:
 
 
 def _members(root: Path, config: EngineConfig) -> list[Member]:
+    from data_engine.correct import effective_documents
+
     links = linked_groups(root)
     members = []
-    for document in load_documents(root):
+    for document in effective_documents(root):
         groups = {document["source"]["group"]}
         groups.update(links.get(document["doc_id"], set()))
         members.append(

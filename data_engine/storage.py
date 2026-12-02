@@ -1,93 +1,277 @@
-"""Immutable files, append-only journals, and the corpus lock."""
+"""Immutable files, append-only journals, and the corpus lock.
+
+Document bytes are published by writing a temporary file, syncing it, and
+linking it into place. A second process waits on an OS lock that the kernel
+releases if the holder dies. Source blobs are never replaced with different
+bytes unless the existing file is a truncated write whose name is its hash.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from data_engine.errors import FileConflict
+from data_engine.errors import EngineError, FileConflict
 
 
-def write_once_bytes(path: Path, data: bytes) -> str:
-    """Create a file or keep identical bytes. Never replace different bytes."""
+def write_once_bytes(path: Path, data: bytes, expected_hash: str | None = None) -> str:
+    """Create a file or keep identical bytes.
+
+    When expected_hash is set and the existing file does not hash to that
+    name, a truncated earlier write is replaced with data that does.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         current = path.read_bytes()
-        if current != data:
-            raise FileConflict(path.name)
+        if current == data:
+            _discard_partial(path)
+            return "exists"
+        if (
+            expected_hash
+            and _sha256(current) != expected_hash
+            and _sha256(data) == expected_hash
+        ):
+            _publish(path, data, replace_existing=True)
+            return "repaired"
+        raise FileConflict(path.name)
+    _publish(path, data, replace_existing=False)
+    return "created"
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    """Append one JSON object and sync it. A torn tail must be repaired first."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    mode = "rb+" if path.exists() else "wb"
+    with path.open(mode) as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() > 0:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                raise EngineError("torn_journal", path.name)
+        handle.write(line.encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def append_jsonl_if_absent(path: Path, record: dict, identity: tuple[str, ...]) -> bool:
+    """Append a record when no existing row has the same identity fields."""
+    for existing in read_jsonl(path):
+        if all(existing.get(key) == record.get(key) for key in identity):
+            return False
+    append_jsonl(path, record)
+    return True
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    """Read a journal whose lines are complete. A torn tail raises EngineError."""
+    records, problems = inspect_jsonl(path)
+    if problems:
+        raise EngineError(problems[0], path.name)
+    return records
+
+
+def inspect_jsonl(path: Path) -> tuple[list[dict], list[str]]:
+    """Return records and problem codes without changing the file."""
+    if not path.exists():
+        return [], []
+    data = path.read_bytes()
+    if not data:
+        return [], []
+    problems: list[str] = []
+    usable = data
+    if not data.endswith(b"\n"):
+        problems.append("torn_journal")
+        head, separator, _tail = data.rpartition(b"\n")
+        usable = head + separator if separator else b""
+    records = []
+    text = usable.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            problems.append("corrupt_journal")
+            break
+    return records, problems
+
+
+def repair_torn_jsonl(path: Path) -> bool:
+    """Drop only a trailing partial line. A damaged earlier line is left in place."""
+    if not path.exists():
+        return False
+    data = path.read_bytes()
+    if not data or data.endswith(b"\n"):
+        return False
+    head, separator, tail = data.rpartition(b"\n")
+    try:
+        json.loads(tail.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        path.write_bytes(head + separator if separator else b"")
+        _fsync_file(path)
+        return True
+    path.write_bytes(data + b"\n")
+    _fsync_file(path)
+    return True
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    """Replace a derived JSON file. Do not use this for source blobs."""
+    _replace_atomic(path, canonical_json(payload))
+
+
+def write_jsonl_atomic(path: Path, records: list[dict]) -> None:
+    """Replace a derived JSONL file."""
+    body = "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in records)
+    _replace_atomic(path, body.encode("utf-8"))
+
+
+def canonical_json(payload: dict) -> bytes:
+    """Stable UTF-8 form used for documents and commit files."""
+    return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def replace_incomplete_file(path: Path, data: bytes) -> str:
+    """Publish data when the current file is missing or is an unfinished write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_bytes() == data:
+        _discard_partial(path)
         return "exists"
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    if path.exists():
+        _publish(path, data, replace_existing=True)
+        return "repaired"
+    _publish(path, data, replace_existing=False)
+    return "created"
+
+
+@contextmanager
+def corpus_lock(root: Path, timeout_seconds: float = 30.0):
+    """Exclusive lock. The kernel releases it if this process dies."""
+    lock_path = root / "datasets" / "processed" / ".lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        _ensure_lock_byte(fd)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("corpus lock is held")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish(path: Path, data: bytes, replace_existing: bool) -> None:
+    temporary = _write_temp(path, data)
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        current = path.read_bytes()
+        if current == data:
+            return
+        if replace_existing:
+            os.replace(temporary, path)
+            _fsync_file(path)
+            _fsync_dir(path.parent)
+            return
+        raise FileConflict(path.name)
+    else:
+        _fsync_file(path)
+        _fsync_dir(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_temp(path: Path, data: bytes) -> Path:
+    temporary = path.with_name(path.name + ".partial")
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
     try:
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
             view = view[written:]
+        os.fsync(fd)
     finally:
         os.close(fd)
-    return "created"
+    return temporary
 
 
-def append_jsonl(path: Path, record: dict) -> None:
-    """Append one JSON object as a single LF-terminated line."""
+def _replace_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(line)
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    """Read a JSONL journal. A missing file is an empty journal."""
-    if not path.exists():
-        return []
-    records = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            records.append(json.loads(line))
-    return records
-
-
-def write_json_atomic(path: Path, payload: dict) -> None:
-    """Replace a derived JSON file. Do not use this for source documents."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    temporary = _write_temp(path, data)
     os.replace(temporary, path)
+    _fsync_file(path)
 
 
-def write_jsonl_atomic(path: Path, records: list[dict]) -> None:
-    """Replace a derived JSONL file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    body = "".join(
-        json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in records
-    )
-    temporary.write_text(body, encoding="utf-8", newline="\n")
-    os.replace(temporary, path)
+def _discard_partial(path: Path) -> None:
+    partial = path.with_name(path.name + ".partial")
+    if partial.exists() and path.exists() and partial.read_bytes() == path.read_bytes():
+        partial.unlink()
 
 
-@contextmanager
-def corpus_lock(root: Path):
-    """Exclusive lock for one local process. Recovery is deleting a stale lock."""
-    lock_path = root / "datasets" / "processed" / ".lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = None
-    for _ in range(100):
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            time.sleep(0.05)
-    if fd is None:
-        raise TimeoutError("corpus lock is held")
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
     try:
-        yield
+        os.fsync(fd)
     finally:
         os.close(fd)
-        lock_path.unlink(missing_ok=True)
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_lock_byte(fd: int) -> None:
+    if os.lseek(fd, 0, os.SEEK_END) == 0:
+        os.write(fd, b"\0")
+        os.fsync(fd)
+
+
+def _try_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise BlockingIOError("corpus lock is held") from exc
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
