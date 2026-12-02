@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -180,9 +183,8 @@ class DurableWriteTests(unittest.TestCase):
             self.assertEqual(empty.read_bytes(), b"")
             self.assertFalse(assignments.is_symlink())
             self.assertFalse(manifest.is_symlink())
-            self.assertFalse(lock.is_symlink())
+            self.assertTrue(lock.is_symlink())
             self.assertEqual(read_jsonl(assignments)[0]["split"], "train")
-            self.assertIn(b"\0", lock.read_bytes())
 
     def test_dangling_partial_symlink_is_removed_before_open(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -212,6 +214,77 @@ class DurableWriteTests(unittest.TestCase):
             self.assertFalse(missing.exists())
             self.assertFalse(written.is_symlink())
             self.assertEqual(written.read_bytes(), b"corpus\n")
+
+    def test_short_journal_write_is_finished_before_success(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = Path(temporary) / "corrections.jsonl"
+            real_write = os.write
+
+            def one_byte(fd: int, data: bytes) -> int:
+                return real_write(fd, data[:1])
+
+            with patch("data_engine.storage.os.write", side_effect=one_byte):
+                append_jsonl(journal, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
+            self.assertEqual(read_jsonl(journal)[0]["split"], "train")
+            self.assertTrue(journal.read_bytes().endswith(b"\n"))
+
+    def test_symlink_lock_does_not_follow_and_stays_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside = base / "outside"
+            outside.write_bytes(b"")
+            root = base / "corpus"
+            processed = root / "datasets" / "processed"
+            processed.mkdir(parents=True)
+            lock = processed / ".lock"
+            try:
+                lock.symlink_to(outside)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            ready = base / "ready"
+            script = (
+                "import sys\n"
+                "import time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[3])\n"
+                "from data_engine.storage import corpus_lock\n"
+                "root = Path(sys.argv[1])\n"
+                "ready = Path(sys.argv[2])\n"
+                "with corpus_lock(root, timeout_seconds=5):\n"
+                "    ready.write_text('held', encoding='utf-8')\n"
+                "    time.sleep(30)\n"
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(root), str(ready), str(Path(__file__).resolve().parents[1])],
+                cwd=Path(__file__).resolve().parents[1],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not ready.exists():
+                    if process.poll() is not None:
+                        self.fail(process.stderr.read())
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    with corpus_lock(root, timeout_seconds=0.3):
+                        pass
+                self.assertLess(time.monotonic() - started, 2)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.stderr is not None:
+                    process.stderr.close()
+            self.assertEqual(outside.read_bytes(), b"")
+            self.assertTrue(lock.is_symlink())
+            with corpus_lock(root, timeout_seconds=2):
+                pass
 
 
 class CrashGapTests(CorpusCase):

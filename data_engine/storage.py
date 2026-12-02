@@ -56,7 +56,7 @@ def append_jsonl(path: Path, record: dict) -> None:
             if os.read(fd, 1) != b"\n":
                 raise EngineError("torn_journal", path.name)
             os.lseek(fd, 0, os.SEEK_END)
-        os.write(fd, line)
+        _write_all(fd, line)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -166,11 +166,16 @@ def replace_incomplete_file(path: Path, data: bytes) -> str:
 @contextmanager
 def corpus_lock(root: Path, timeout_seconds: float = 30.0):
     """Exclusive lock. The kernel releases it if this process dies."""
-    lock_path = root / "datasets" / "processed" / ".lock"
-    _mkdir(lock_path.parent)
-    fd, _created = _open_regular(lock_path)
+    processed = root / "datasets" / "processed"
+    _mkdir(processed)
+    if os.name == "nt":
+        fd = _open_lock_file(processed / ".lock")
+    else:
+        _ensure_lock_marker(processed / ".lock")
+        fd = os.open(processed, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        _ensure_lock_byte(fd)
+        if os.name == "nt":
+            _ensure_lock_byte(fd)
         deadline = time.monotonic() + timeout_seconds
         while True:
             try:
@@ -213,10 +218,7 @@ def _write_temp(path: Path, data: bytes) -> Path:
     temporary = path.with_name(path.name + ".partial")
     fd = _open_partial(temporary)
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
+        _write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -266,6 +268,46 @@ def _discard_partial(path: Path) -> None:
         return
     if partial.is_file() and path.is_file() and not path.is_symlink() and partial.read_bytes() == path.read_bytes():
         partial.unlink()
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte. A short os.write is continued, not treated as success."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("incomplete write")
+        view = view[written:]
+
+
+def _ensure_lock_marker(path: Path) -> None:
+    """Create a regular marker when the name is absent. Never replace or follow a symlink."""
+    if path.is_symlink() or path.exists():
+        return
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _binary_flag() | _nofollow_flag()
+    try:
+        fd = os.open(path, flags, 0o644)
+    except FileExistsError:
+        return
+    try:
+        _write_all(fd, b"\0")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _open_lock_file(path: Path) -> int:
+    """Open the Windows lock file. An existing symlink is refused, not removed."""
+    if path.is_symlink():
+        raise EngineError("lock_symlink", path.name)
+    create = os.O_CREAT | os.O_EXCL | os.O_RDWR | _binary_flag() | _nofollow_flag()
+    existing = os.O_RDWR | _binary_flag() | _nofollow_flag()
+    try:
+        return os.open(path, create, 0o644)
+    except FileExistsError:
+        if path.is_symlink():
+            raise EngineError("lock_symlink", path.name)
+        return os.open(path, existing)
 
 
 def _open_regular(path: Path) -> tuple[int, bool]:
