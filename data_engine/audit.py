@@ -8,7 +8,7 @@ from pathlib import Path
 
 from data_engine.clean import doc_id_for, sha256_bytes, sha256_text
 from data_engine.config import EngineConfig
-from data_engine.corpus import blob_path, corpus_paths, iter_document_files
+from data_engine.corpus import blob_path, corpus_paths, iter_document_files, layout_dir, real_root, walk_files
 from data_engine.correct import ALLOWED_FIELDS, apply_corrections
 from data_engine.recover import commit_is_consistent
 from data_engine.simhash import simhash
@@ -77,12 +77,14 @@ def _audit_unlocked(root: Path, config: EngineConfig) -> list[Finding]:
 
 
 def _audit_partials(root: Path, findings: list[Finding]) -> None:
-    datasets = root / "datasets"
+    datasets = layout_dir(root, "datasets")
     if not datasets.exists():
         return
-    for partial in sorted(datasets.rglob("*.partial")):
-        if partial.is_file():
-            findings.append(Finding("incomplete_partial", partial.relative_to(root).as_posix(), "partial"))
+    anchor = real_root(root)
+    for partial in sorted(walk_files(datasets, ".partial")):
+        if partial.is_symlink() or not partial.is_file():
+            continue
+        findings.append(Finding("incomplete_partial", partial.relative_to(anchor).as_posix(), "partial"))
 
 
 def _audit_journal(path: Path, findings: list[Finding]) -> list[dict]:

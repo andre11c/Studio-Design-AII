@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from data_engine.clean import doc_id_filename, doc_id_for
-from data_engine.corpus import commit_path, corpus_paths, document_path, iter_document_files
+from data_engine.corpus import commit_path, corpus_paths, document_path, iter_document_files, layout_dir, walk_files
 from data_engine.errors import EngineError
 from data_engine.storage import (
     append_jsonl_if_absent,
@@ -303,13 +303,13 @@ def _complete_document(data: bytes, doc_id: str) -> bool:
 
 
 def _recover_partials(root: Path) -> tuple[int, int]:
-    datasets = root / "datasets"
+    datasets = layout_dir(root, "datasets")
     if not datasets.exists():
         return 0, 0
     blobs = corpus_paths(root)["blobs"]
     removed = 0
     repaired = 0
-    for partial in sorted(datasets.rglob("*.partial")):
+    for partial in sorted(walk_files(datasets, ".partial")):
         if partial.is_symlink():
             partial.unlink()
             removed += 1

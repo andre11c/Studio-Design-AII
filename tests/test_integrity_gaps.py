@@ -19,7 +19,7 @@ from data_engine.audit import audit_corpus
 from data_engine.clean import doc_id_filename, doc_id_for
 from data_engine.config import load_config
 from data_engine.correct import correct_metadata
-from data_engine.corpus import corpus_paths, document_path
+from data_engine.corpus import blob_path, corpus_paths, document_path
 from data_engine.errors import EngineError
 from data_engine.recover import commit_is_consistent, recover
 from data_engine.storage import (
@@ -29,6 +29,7 @@ from data_engine.storage import (
     append_jsonl,
     corpus_lock,
     read_jsonl,
+    write_once_bytes,
     repair_torn_jsonl,
     write_json_atomic,
 )
@@ -321,6 +322,54 @@ class DurableWriteTests(unittest.TestCase):
             self.assertEqual(caught.exception.reason, "lock_symlink")
             self.assertEqual(outside.read_bytes(), b"")
             self.assertTrue(lock.is_symlink())
+
+    def test_layout_directory_symlink_is_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / "keep.partial"
+            secret.write_bytes(b"secret")
+            root = base / "corpus"
+            root.mkdir()
+            try:
+                (root / "datasets").symlink_to(outside)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            with self.assertRaises(EngineError) as caught:
+                recover(root)
+            self.assertEqual(caught.exception.reason, "layout_symlink")
+            self.assertEqual(secret.read_bytes(), b"secret")
+            self.assertFalse((outside / ".lock").exists())
+
+            nested = base / "nested"
+            nested.mkdir()
+            (nested / "datasets" / "raw").mkdir(parents=True)
+            (nested / "datasets" / "elsewhere").symlink_to(outside)
+            report = recover(nested)
+            self.assertEqual(report.removed_partials, 0)
+            self.assertEqual(secret.read_bytes(), b"secret")
+
+            planted = base / "planted"
+            target = base / "target"
+            target.mkdir()
+            raw = planted / "datasets" / "raw"
+            raw.mkdir(parents=True)
+            documents = planted / "datasets" / "processed"
+            documents.mkdir(parents=True)
+            digest = "ab" * 32
+            try:
+                (raw / "blobs").symlink_to(target)
+                (documents / "documents").symlink_to(target)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            with self.assertRaises(EngineError) as caught:
+                write_once_bytes(blob_path(planted, digest), b"nope", expected_hash=digest)
+            self.assertEqual(caught.exception.reason, "layout_symlink")
+            with self.assertRaises(EngineError) as caught:
+                document_path(planted, "sha256:" + digest)
+            self.assertEqual(caught.exception.reason, "layout_symlink")
+            self.assertEqual(list(target.iterdir()), [])
 
 
 class CrashGapTests(CorpusCase):

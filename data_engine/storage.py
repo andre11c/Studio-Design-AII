@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from data_engine.corpus import layout_dir
 from data_engine.errors import EngineError, FileConflict
 
 
@@ -166,7 +167,7 @@ def replace_incomplete_file(path: Path, data: bytes) -> str:
 @contextmanager
 def corpus_lock(root: Path, timeout_seconds: float = 30.0):
     """Exclusive lock. The kernel releases it if this process dies."""
-    processed = root / "datasets" / "processed"
+    processed = layout_dir(root, "datasets", "processed")
     _mkdir(processed)
     if os.name == "nt":
         fd = _open_lock_file(processed / ".lock")
@@ -349,9 +350,13 @@ def _fsync_file(path: Path) -> None:
 
 def _mkdir(path: Path) -> None:
     """Create a directory and, on POSIX, sync its parent so the entry survives a crash."""
+    if path.is_symlink():
+        raise EngineError("layout_symlink", path.name)
     if path.exists() or path == path.parent:
         return
     _mkdir(path.parent)
+    if path.is_symlink():
+        raise EngineError("layout_symlink", path.name)
     path.mkdir(exist_ok=True)
     _fsync_dir(path.parent)
 
