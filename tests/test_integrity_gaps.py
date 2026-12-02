@@ -20,6 +20,7 @@ from data_engine.clean import doc_id_filename, doc_id_for
 from data_engine.config import load_config
 from data_engine.correct import correct_metadata
 from data_engine.corpus import corpus_paths, document_path
+from data_engine.errors import EngineError
 from data_engine.recover import commit_is_consistent, recover
 from data_engine.storage import (
     _binary_flag,
@@ -176,8 +177,14 @@ class DurableWriteTests(unittest.TestCase):
                 self.skipTest("symlinks are not available")
             append_jsonl(assignments, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
             append_jsonl(manifest, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
-            with corpus_lock(root):
-                pass
+            if os.name == "nt":
+                with self.assertRaises(EngineError) as caught:
+                    with corpus_lock(root):
+                        pass
+                self.assertEqual(caught.exception.reason, "lock_symlink")
+            else:
+                with corpus_lock(root):
+                    pass
             self.assertFalse(dangling.exists())
             self.assertEqual(existing.read_bytes(), b"keep\n")
             self.assertEqual(empty.read_bytes(), b"")
@@ -241,6 +248,14 @@ class DurableWriteTests(unittest.TestCase):
                 lock.symlink_to(outside)
             except OSError:
                 self.skipTest("symlinks are not available")
+            if os.name == "nt":
+                with self.assertRaises(EngineError) as caught:
+                    with corpus_lock(root, timeout_seconds=1):
+                        pass
+                self.assertEqual(caught.exception.reason, "lock_symlink")
+                self.assertEqual(outside.read_bytes(), b"")
+                self.assertTrue(lock.is_symlink())
+                return
             ready = base / "ready"
             script = (
                 "import sys\n"
@@ -285,6 +300,27 @@ class DurableWriteTests(unittest.TestCase):
             self.assertTrue(lock.is_symlink())
             with corpus_lock(root, timeout_seconds=2):
                 pass
+
+    def test_windows_lock_refuses_a_symlink_without_following_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside = base / "outside"
+            outside.write_bytes(b"")
+            root = base / "corpus"
+            processed = root / "datasets" / "processed"
+            processed.mkdir(parents=True)
+            lock = processed / ".lock"
+            try:
+                lock.symlink_to(outside)
+            except OSError:
+                self.skipTest("symlinks are not available")
+            with patch("data_engine.storage.os.name", "nt"):
+                with self.assertRaises(EngineError) as caught:
+                    with corpus_lock(root):
+                        pass
+            self.assertEqual(caught.exception.reason, "lock_symlink")
+            self.assertEqual(outside.read_bytes(), b"")
+            self.assertTrue(lock.is_symlink())
 
 
 class CrashGapTests(CorpusCase):
