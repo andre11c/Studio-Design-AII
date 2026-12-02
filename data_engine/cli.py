@@ -48,7 +48,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "assignments={restored_assignments} manifest={restored_manifest_rows} "
                 "commits={finished_commits} journals={truncated_journals} "
-                "partials={removed_partials} blobs={repaired_blobs}".format(**report.__dict__)
+                "partials={removed_partials} blobs={repaired_blobs} "
+                "skipped={skipped_conflicts}".format(**report.__dict__)
             )
             return 0
         if args.command == "audit":

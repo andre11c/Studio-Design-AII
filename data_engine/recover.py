@@ -15,10 +15,12 @@ from pathlib import Path
 
 from data_engine.clean import doc_id_for
 from data_engine.corpus import corpus_paths, document_path, iter_document_files
+from data_engine.errors import EngineError
 from data_engine.storage import (
     append_jsonl_if_absent,
     canonical_json,
     corpus_lock,
+    inspect_jsonl,
     repair_torn_jsonl,
     replace_incomplete_file,
     write_json_atomic,
@@ -30,7 +32,7 @@ JOURNALS = ("manifest", "duplicates", "quarantine", "assignments", "corrections"
 
 @dataclass(frozen=True)
 class RecoveryReport:
-    """What one recovery pass changed."""
+    """What one recovery pass changed. Conflicts are counted and left untouched."""
 
     restored_assignments: int
     restored_manifest_rows: int
@@ -38,6 +40,41 @@ class RecoveryReport:
     truncated_journals: int
     removed_partials: int
     repaired_blobs: int
+    skipped_conflicts: int
+
+
+@dataclass(frozen=True)
+class _CommitOutcome:
+    added_assignment: bool = False
+    added_manifest: bool = False
+    finished: bool = False
+    skipped: bool = False
+
+
+def commit_is_consistent(payload: dict) -> bool:
+    """True when the commit's document, split, and manifest describe one admission."""
+    if not isinstance(payload, dict):
+        return False
+    record = payload.get("document")
+    assignment = payload.get("assignment")
+    manifest = payload.get("manifest")
+    if not isinstance(record, dict) or not isinstance(assignment, dict) or not isinstance(manifest, dict):
+        return False
+    doc_id = record.get("doc_id")
+    split = record.get("split")
+    if not isinstance(doc_id, str) or split not in {"train", "validation"}:
+        return False
+    if assignment.get("doc_id") != doc_id or manifest.get("doc_id") != doc_id:
+        return False
+    if assignment.get("split") != split or manifest.get("split") != split:
+        return False
+    if assignment.get("cluster_key") != record.get("cluster_key"):
+        return False
+    if manifest.get("raw_sha256") != record.get("raw_sha256"):
+        return False
+    if manifest.get("domain") != record.get("domain") or manifest.get("language") != record.get("language"):
+        return False
+    return True
 
 
 def recover(root: Path) -> RecoveryReport:
@@ -56,16 +93,18 @@ def recover_unlocked(root: Path) -> RecoveryReport:
     restored_assignments = 0
     restored_manifests = 0
     finished = 0
+    skipped = 0
+    covered: set[str] = set()
     commits = paths["commits"]
     if commits.exists():
         for commit_path in sorted(commits.glob("*.json")):
+            covered.add(f"sha256:{commit_path.stem}")
             outcome = _ensure_commit(root, commit_path)
-            if outcome is None:
-                continue
-            restored_assignments += int(outcome[0])
-            restored_manifests += int(outcome[1])
-            finished += int(outcome[2])
-    extra_assignments, extra_manifests = _restore_journals_from_documents(root)
+            restored_assignments += int(outcome.added_assignment)
+            restored_manifests += int(outcome.added_manifest)
+            finished += int(outcome.finished)
+            skipped += int(outcome.skipped)
+    extra_assignments, extra_manifests = _restore_journals_from_documents(root, covered)
     removed, repaired = _recover_partials(root)
     return RecoveryReport(
         restored_assignments=restored_assignments + extra_assignments,
@@ -74,6 +113,7 @@ def recover_unlocked(root: Path) -> RecoveryReport:
         truncated_journals=truncated,
         removed_partials=removed,
         repaired_blobs=repaired,
+        skipped_conflicts=skipped,
     )
 
 
@@ -107,46 +147,58 @@ def publish_admission(root: Path, record: dict, reason: str) -> None:
                 "manifest": manifest,
             },
         )
-    _ensure_commit(root, commit_path)
+    outcome = _ensure_commit(root, commit_path)
+    if outcome.skipped:
+        raise EngineError("commit_conflict", record["doc_id"])
 
 
-def _ensure_commit(root: Path, commit_path: Path) -> tuple[bool, bool, bool] | None:
+def _ensure_commit(root: Path, commit_path: Path) -> _CommitOutcome:
+    """Finish one commit. A conflict or an ambiguous row is left as it is."""
     try:
         payload = json.loads(commit_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    record = payload.get("document")
-    assignment = payload.get("assignment")
-    manifest = payload.get("manifest")
-    if not isinstance(record, dict) or not isinstance(assignment, dict) or not isinstance(manifest, dict):
-        return None
-    doc_id = record.get("doc_id")
-    if not isinstance(doc_id, str):
-        return None
+        return _CommitOutcome(skipped=True)
+    if not commit_is_consistent(payload):
+        return _CommitOutcome(skipped=True)
+    record = payload["document"]
+    assignment = payload["assignment"]
+    manifest = payload["manifest"]
+    doc_id = record["doc_id"]
     try:
         path = document_path(root, doc_id)
     except ValueError:
-        return None
-    document_bytes = canonical_json(record)
-    current = path.read_bytes() if path.exists() else b""
-    if not (path.exists() and current == document_bytes):
-        if path.exists() and _complete_document(current, doc_id):
-            pass
-        else:
-            replace_incomplete_file(path, document_bytes)
+        return _CommitOutcome(skipped=True)
     paths = corpus_paths(root)
-    added_assignment = append_jsonl_if_absent(paths["assignments"], assignment, ("doc_id",))
-    added_manifest = append_jsonl_if_absent(paths["manifest"], manifest, ("doc_id",))
+    assignment_rows = _rows_for(paths["assignments"], doc_id)
+    manifest_rows = _rows_for(paths["manifest"], doc_id)
+    if len(assignment_rows) > 1 or len(manifest_rows) > 1:
+        return _CommitOutcome(skipped=True)
+    if assignment_rows and not _agrees(assignment_rows[0], assignment, ("doc_id", "split", "cluster_key")):
+        return _CommitOutcome(skipped=True)
+    if manifest_rows and not _agrees(
+        manifest_rows[0], manifest, ("doc_id", "split", "raw_sha256", "domain", "language")
+    ):
+        return _CommitOutcome(skipped=True)
+    state = _document_state(path, doc_id, record)
+    if state == "conflict":
+        return _CommitOutcome(skipped=True)
+    if state in {"missing", "incomplete"}:
+        replace_incomplete_file(path, canonical_json(record))
+    added_assignment = False
+    added_manifest = False
+    if not assignment_rows:
+        added_assignment = append_jsonl_if_absent(paths["assignments"], assignment, ("doc_id",))
+    if not manifest_rows:
+        added_manifest = append_jsonl_if_absent(paths["manifest"], manifest, ("doc_id",))
     finished = payload.get("applied") is not True
     if finished:
         payload["applied"] = True
         write_json_atomic(commit_path, payload)
-    return added_assignment, added_manifest, finished
+    return _CommitOutcome(added_assignment, added_manifest, finished, False)
 
 
-def _restore_journals_from_documents(root: Path) -> tuple[int, int]:
+def _restore_journals_from_documents(root: Path, covered: set[str]) -> tuple[int, int]:
+    """Backfill journals only for a complete document that has no commit."""
     paths = corpus_paths(root)
     assignments = 0
     manifests = 0
@@ -159,37 +211,77 @@ def _restore_journals_from_documents(root: Path) -> tuple[int, int]:
         if not isinstance(document, dict):
             continue
         doc_id = document.get("doc_id")
-        if not isinstance(doc_id, str) or not _complete_document(raw, doc_id):
+        if not isinstance(doc_id, str) or doc_id in covered or not _complete_document(raw, doc_id):
             continue
         split = document.get("split")
         if split not in {"train", "validation"}:
             continue
-        added_assignment = append_jsonl_if_absent(
-            paths["assignments"],
-            {
-                "assigned_at": document.get("ingested_at", ""),
-                "cluster_key": document.get("cluster_key", doc_id),
-                "doc_id": doc_id,
-                "reason": "recovered",
-                "split": split,
-            },
-            ("doc_id",),
-        )
-        added_manifest = append_jsonl_if_absent(
-            paths["manifest"],
-            {
-                "doc_id": doc_id,
-                "domain": document.get("domain", ""),
-                "ingested_at": document.get("ingested_at", ""),
-                "language": document.get("language", ""),
-                "raw_sha256": document.get("raw_sha256", ""),
-                "split": split,
-            },
-            ("doc_id",),
-        )
-        assignments += int(added_assignment)
-        manifests += int(added_manifest)
+        existing_assignments = _rows_for(paths["assignments"], doc_id)
+        existing_manifest = _rows_for(paths["manifest"], doc_id)
+        if len(existing_assignments) > 1 or len(existing_manifest) > 1:
+            continue
+        if existing_assignments and existing_assignments[0].get("split") != split:
+            continue
+        if existing_manifest and existing_manifest[0].get("split") != split:
+            continue
+        if not existing_assignments:
+            assignments += int(
+                append_jsonl_if_absent(
+                    paths["assignments"],
+                    {
+                        "assigned_at": document.get("ingested_at", ""),
+                        "cluster_key": document.get("cluster_key", doc_id),
+                        "doc_id": doc_id,
+                        "reason": "recovered",
+                        "split": split,
+                    },
+                    ("doc_id",),
+                )
+            )
+        if not existing_manifest:
+            manifests += int(
+                append_jsonl_if_absent(
+                    paths["manifest"],
+                    {
+                        "doc_id": doc_id,
+                        "domain": document.get("domain", ""),
+                        "ingested_at": document.get("ingested_at", ""),
+                        "language": document.get("language", ""),
+                        "raw_sha256": document.get("raw_sha256", ""),
+                        "split": split,
+                    },
+                    ("doc_id",),
+                )
+            )
     return assignments, manifests
+
+
+def _rows_for(path: Path, doc_id: str) -> list[dict]:
+    rows, problems = inspect_jsonl(path)
+    if "corrupt_journal" in problems:
+        raise EngineError("corrupt_journal", path.name)
+    return [row for row in rows if isinstance(row, dict) and row.get("doc_id") == doc_id]
+
+
+def _agrees(row: dict, expected: dict, keys: tuple[str, ...]) -> bool:
+    return all(row.get(key) == expected.get(key) for key in keys)
+
+
+def _document_state(path: Path, doc_id: str, record: dict) -> str:
+    if not path.exists():
+        return "missing"
+    current = path.read_bytes()
+    if current == canonical_json(record):
+        return "match"
+    try:
+        parsed = json.loads(current.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "incomplete"
+    if parsed == record:
+        return "match"
+    if _complete_document(current, doc_id):
+        return "conflict"
+    return "incomplete"
 
 
 def _complete_document(data: bytes, doc_id: str) -> bool:

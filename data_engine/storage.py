@@ -24,7 +24,7 @@ def write_once_bytes(path: Path, data: bytes, expected_hash: str | None = None) 
     When expected_hash is set and the existing file does not hash to that
     name, a truncated earlier write is replaced with data that does.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir(path.parent)
     if path.exists():
         current = path.read_bytes()
         if current == data:
@@ -44,9 +44,10 @@ def write_once_bytes(path: Path, data: bytes, expected_hash: str | None = None) 
 
 def append_jsonl(path: Path, record: dict) -> None:
     """Append one JSON object and sync it. A torn tail must be repaired first."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    created = not path.exists()
+    _mkdir(path.parent)
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-    mode = "rb+" if path.exists() else "wb"
+    mode = "wb" if created else "rb+"
     with path.open(mode) as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell() > 0:
@@ -56,6 +57,8 @@ def append_jsonl(path: Path, record: dict) -> None:
         handle.write(line.encode("utf-8"))
         handle.flush()
         os.fsync(handle.fileno())
+    if created:
+        _fsync_dir(path.parent)
 
 
 def append_jsonl_if_absent(path: Path, record: dict, identity: tuple[str, ...]) -> bool:
@@ -138,7 +141,7 @@ def canonical_json(payload: dict) -> bytes:
 
 def replace_incomplete_file(path: Path, data: bytes) -> str:
     """Publish data when the current file is missing or is an unfinished write."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir(path.parent)
     if path.exists() and path.read_bytes() == data:
         _discard_partial(path)
         return "exists"
@@ -153,7 +156,7 @@ def replace_incomplete_file(path: Path, data: bytes) -> str:
 def corpus_lock(root: Path, timeout_seconds: float = 30.0):
     """Exclusive lock. The kernel releases it if this process dies."""
     lock_path = root / "datasets" / "processed" / ".lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir(lock_path.parent)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         _ensure_lock_byte(fd)
@@ -206,14 +209,17 @@ def _write_temp(path: Path, data: bytes) -> Path:
         os.fsync(fd)
     finally:
         os.close(fd)
+    _fsync_dir(path.parent)
     return temporary
 
 
 def _replace_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Publish a derived file. On POSIX the parent directory is synced after replace."""
+    _mkdir(path.parent)
     temporary = _write_temp(path, data)
     os.replace(temporary, path)
     _fsync_file(path)
+    _fsync_dir(path.parent)
 
 
 def _discard_partial(path: Path) -> None:
@@ -230,8 +236,18 @@ def _fsync_file(path: Path) -> None:
         os.close(fd)
 
 
+def _mkdir(path: Path) -> None:
+    """Create a directory and, on POSIX, sync its parent so the entry survives a crash."""
+    if path.exists() or path == path.parent:
+        return
+    _mkdir(path.parent)
+    path.mkdir(exist_ok=True)
+    _fsync_dir(path.parent)
+
+
 def _fsync_dir(path: Path) -> None:
-    if os.name == "nt":
+    """Sync a directory on POSIX. Windows has no portable directory fsync."""
+    if os.name == "nt" or not path.exists():
         return
     fd = os.open(path, os.O_RDONLY)
     try:

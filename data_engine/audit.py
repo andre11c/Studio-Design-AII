@@ -10,6 +10,7 @@ from data_engine.clean import doc_id_for, sha256_bytes, sha256_text
 from data_engine.config import EngineConfig
 from data_engine.corpus import corpus_paths, iter_document_files
 from data_engine.correct import ALLOWED_FIELDS, apply_corrections
+from data_engine.recover import commit_is_consistent
 from data_engine.simhash import simhash
 from data_engine.split import Member, member_clusters
 from data_engine.storage import corpus_lock, inspect_jsonl
@@ -168,6 +169,8 @@ def _audit_commits(folder: Path, documents: dict[str, dict], findings: list[Find
         if payload is None:
             findings.append(Finding("unreadable_commit", path.name, "json"))
             continue
+        if not commit_is_consistent(payload):
+            findings.append(Finding("commit_conflict", path.name, "commit"))
         if payload.get("applied") is not True:
             findings.append(Finding("unapplied_commit", path.name, "commit"))
         record = payload.get("document")
@@ -225,18 +228,45 @@ def _audit_clusters(
 
 
 def _audit_export(path: Path, documents: list[dict], findings: list[Finding]) -> None:
+    """Check the train export for damage, validation leaks, missing rows, and strangers."""
+    train_text = {
+        item["doc_id"]: sha256_text(item["text"])
+        for item in documents
+        if item.get("split") == "train" and isinstance(item.get("doc_id"), str) and isinstance(item.get("text"), str)
+    }
     validation_ids = {item["doc_id"] for item in documents if item.get("split") == "validation"}
     validation_hashes = {
         sha256_text(item["text"])
         for item in documents
         if item.get("split") == "validation" and isinstance(item.get("text"), str)
     }
-    rows, _problems = inspect_jsonl(path)
+    if not path.exists():
+        for doc_id in sorted(train_text):
+            findings.append(Finding("export_missing", doc_id, "train.jsonl"))
+        return
+    rows, problems = inspect_jsonl(path)
+    for problem in problems:
+        code = "torn_export" if problem == "torn_journal" else "corrupt_export"
+        findings.append(Finding(code, path.name, "export"))
+    present: set[str] = set()
+    mismatched: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
+            findings.append(Finding("corrupt_export", path.name, "export"))
             continue
         doc_id = row.get("doc_id") if isinstance(row.get("doc_id"), str) else ""
         text = row.get("text")
         text_hash = sha256_text(text) if isinstance(text, str) else ""
         if doc_id in validation_ids or (text_hash and text_hash in validation_hashes):
             findings.append(Finding("validation_in_export", doc_id or path.name, "train.jsonl"))
+        if doc_id in train_text:
+            if text_hash == train_text[doc_id]:
+                present.add(doc_id)
+            else:
+                mismatched.add(doc_id)
+                findings.append(Finding("export_mismatch", doc_id, "train.jsonl"))
+        elif doc_id not in validation_ids:
+            findings.append(Finding("export_foreign", doc_id or path.name, "train.jsonl"))
+    for doc_id in sorted(train_text):
+        if doc_id not in present and doc_id not in mismatched:
+            findings.append(Finding("export_missing", doc_id, "train.jsonl"))

@@ -1,0 +1,298 @@
+"""Durability, export completeness, and conflict recovery.
+
+Fixtures stay in a temporary directory. They are not a training corpus.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from data_engine.audit import audit_corpus
+from data_engine.config import load_config
+from data_engine.correct import correct_metadata
+from data_engine.corpus import corpus_paths, document_path
+from data_engine.recover import recover
+from data_engine.storage import _fsync_dir, append_jsonl, read_jsonl, write_json_atomic
+from tests.test_data_engine import CorpusCase, far_text
+
+
+def _codes(findings) -> set[str]:
+    return {item.code for item in findings}
+
+
+def _rewrite(path: Path, rows: list[dict]) -> None:
+    body = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
+    path.write_text(body, encoding="utf-8")
+
+
+class DirectorySyncTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "directory fsync is only required on POSIX")
+    def test_replace_and_new_journal_sync_the_parent_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            derived = root / "derived"
+            derived.mkdir()
+            journal = root / "journals" / "manifest.jsonl"
+            synced: list[Path] = []
+            original = _fsync_dir
+
+            def record(path: Path) -> None:
+                synced.append(Path(path))
+                original(path)
+
+            with patch("data_engine.storage._fsync_dir", side_effect=record):
+                write_json_atomic(derived / "stats.json", {"documents": 1})
+                self.assertIn(derived, synced)
+                synced.clear()
+                append_jsonl(journal, {"doc_id": "sha256:" + "ab" * 32, "split": "train"})
+            self.assertTrue((derived / "stats.json").is_file())
+            self.assertIn(journal.parent, synced)
+            self.assertEqual(read_jsonl(journal)[0]["split"], "train")
+            again = read_jsonl(journal)
+            append_jsonl(journal, {"doc_id": "sha256:" + "cd" * 32, "split": "validation"})
+            self.assertEqual(len(read_jsonl(journal)), 2)
+            self.assertEqual(again[0]["doc_id"], read_jsonl(journal)[0]["doc_id"])
+
+
+class CrashGapTests(CorpusCase):
+    def test_each_gap_between_writes_is_finished_from_a_consistent_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(Path(temporary))
+            accepted = self.ingest(root, "one", far_text(21), "gap-group")
+            paths = corpus_paths(root)
+            document = document_path(root, accepted.doc_id)
+            blob = paths["blobs"] / accepted.raw_sha256
+            original_document = document.read_bytes()
+            original_blob = blob.read_bytes()
+            commit_path = paths["commits"] / f"{accepted.doc_id.split(':', 1)[1]}.json"
+
+            document.unlink()
+            self._set_applied(commit_path, False)
+            manifest_bytes = paths["manifest"].read_bytes()
+            assignment_bytes = paths["assignments"].read_bytes()
+            report = recover(root)
+            self.assertEqual(report.skipped_conflicts, 0)
+            self.assertEqual(document.read_bytes(), original_document)
+            self.assertEqual(paths["manifest"].read_bytes(), manifest_bytes)
+            self.assertEqual(paths["assignments"].read_bytes(), assignment_bytes)
+            self.assertEqual(blob.read_bytes(), original_blob)
+
+            paths["manifest"].write_bytes(b"")
+            paths["assignments"].write_bytes(b"")
+            self._set_applied(commit_path, False)
+            report = recover(root)
+            self.assertEqual(report.restored_assignments, 1)
+            self.assertEqual(report.restored_manifest_rows, 1)
+            self.assertEqual(report.skipped_conflicts, 0)
+            self.assertEqual(document.read_bytes(), original_document)
+            self.assertEqual(read_jsonl(paths["assignments"])[0]["split"], accepted.split)
+            self.assertEqual(blob.read_bytes(), original_blob)
+
+            assignment_after_manifest = paths["assignments"].read_bytes()
+            paths["assignments"].write_bytes(b"")
+            manifest_bytes = paths["manifest"].read_bytes()
+            self._set_applied(commit_path, False)
+            report = recover(root)
+            self.assertEqual(report.restored_assignments, 1)
+            self.assertEqual(report.restored_manifest_rows, 0)
+            self.assertEqual(paths["manifest"].read_bytes(), manifest_bytes)
+            self.assertEqual(document.read_bytes(), original_document)
+            self.assertEqual(paths["assignments"].read_bytes(), assignment_after_manifest)
+            self.assertEqual(blob.read_bytes(), original_blob)
+            self.assertEqual(audit_corpus(root, load_config(root)), [])
+
+    def _set_applied(self, commit_path: Path, applied: bool) -> None:
+        payload = json.loads(commit_path.read_text(encoding="utf-8"))
+        payload["applied"] = applied
+        commit_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_conflicting_records_are_not_repaired(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(Path(temporary))
+            config = load_config(root)
+            accepted = self.ingest(root, "one", far_text(22), "conflict-group")
+            paths = corpus_paths(root)
+            document = document_path(root, accepted.doc_id)
+            blob = paths["blobs"] / accepted.raw_sha256
+            original_blob = blob.read_bytes()
+            correct_metadata(
+                root, accepted.doc_id, "source.title", "Corrected title", "keep this history", config
+            )
+            corrections = paths["corrections"].read_bytes()
+            document_bytes = document.read_bytes()
+            rows = read_jsonl(paths["assignments"])
+            rows[0]["split"] = "validation" if rows[0]["split"] == "train" else "train"
+            _rewrite(paths["assignments"], rows)
+            conflicting_assignment = paths["assignments"].read_bytes()
+            manifest_bytes = paths["manifest"].read_bytes()
+            report = recover(root)
+            self.assertGreaterEqual(report.skipped_conflicts, 1)
+            self.assertEqual(report.restored_assignments, 0)
+            self.assertEqual(paths["assignments"].read_bytes(), conflicting_assignment)
+            self.assertEqual(paths["manifest"].read_bytes(), manifest_bytes)
+            self.assertEqual(document.read_bytes(), document_bytes)
+            self.assertEqual(paths["corrections"].read_bytes(), corrections)
+            self.assertEqual(blob.read_bytes(), original_blob)
+            self.assertIn("assignment_mismatch", _codes(audit_corpus(root, config)))
+
+            _rewrite(paths["assignments"], read_jsonl(paths["assignments"]))
+            # The conflicting split is still there. Restore the original split from the document
+            # only in this test fixture, so the next case starts from one disagreement.
+            stored = json.loads(document_bytes.decode("utf-8"))
+            fixed = read_jsonl(paths["assignments"])
+            fixed[0]["split"] = stored["split"]
+            _rewrite(paths["assignments"], fixed)
+            manifest_rows = read_jsonl(paths["manifest"])
+            manifest_rows[0]["split"] = "validation" if manifest_rows[0]["split"] == "train" else "train"
+            _rewrite(paths["manifest"], manifest_rows)
+            conflicting_manifest = paths["manifest"].read_bytes()
+            assignment_bytes = paths["assignments"].read_bytes()
+            report = recover(root)
+            self.assertGreaterEqual(report.skipped_conflicts, 1)
+            self.assertEqual(paths["manifest"].read_bytes(), conflicting_manifest)
+            self.assertEqual(paths["assignments"].read_bytes(), assignment_bytes)
+            self.assertEqual(document.read_bytes(), document_bytes)
+            self.assertEqual(paths["corrections"].read_bytes(), corrections)
+            self.assertIn("manifest_mismatch", _codes(audit_corpus(root, config)))
+
+    def test_inconsistent_commit_does_not_rebuild_a_document(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(Path(temporary))
+            accepted = self.ingest(root, "one", far_text(23), "internal-group")
+            paths = corpus_paths(root)
+            document = document_path(root, accepted.doc_id)
+            blob = paths["blobs"] / accepted.raw_sha256
+            original_blob = blob.read_bytes()
+            commit_path = paths["commits"] / f"{accepted.doc_id.split(':', 1)[1]}.json"
+            payload = json.loads(commit_path.read_text(encoding="utf-8"))
+            payload["applied"] = False
+            payload["assignment"]["split"] = "validation" if payload["assignment"]["split"] == "train" else "train"
+            commit_path.write_text(json.dumps(payload), encoding="utf-8")
+            document.unlink()
+            paths["assignments"].write_bytes(b"")
+            paths["manifest"].write_bytes(b"")
+            report = recover(root)
+            self.assertGreaterEqual(report.skipped_conflicts, 1)
+            self.assertFalse(document.exists())
+            self.assertEqual(paths["assignments"].read_bytes(), b"")
+            self.assertEqual(paths["manifest"].read_bytes(), b"")
+            self.assertEqual(blob.read_bytes(), original_blob)
+            findings = audit_corpus(root, load_config(root))
+            self.assertIn("commit_conflict", _codes(findings))
+            self.assertNotIn(far_text(23).split()[0], " ".join(item.detail for item in findings))
+
+    def test_complete_document_that_disagrees_does_not_receive_new_journal_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(Path(temporary))
+            accepted = self.ingest(root, "one", far_text(24), "edit-group")
+            paths = corpus_paths(root)
+            document = document_path(root, accepted.doc_id)
+            payload = json.loads(document.read_text(encoding="utf-8"))
+            payload["source"]["title"] = "Hand edited"
+            edited = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+            document.write_bytes(edited)
+            paths["assignments"].write_bytes(b"")
+            paths["manifest"].write_bytes(b"")
+            report = recover(root)
+            self.assertGreaterEqual(report.skipped_conflicts, 1)
+            self.assertEqual(report.restored_assignments, 0)
+            self.assertEqual(report.restored_manifest_rows, 0)
+            self.assertEqual(document.read_bytes(), edited)
+            self.assertEqual(paths["assignments"].read_bytes(), b"")
+            self.assertEqual(paths["manifest"].read_bytes(), b"")
+            self.assertIn("commit_mismatch", _codes(audit_corpus(root, load_config(root))))
+
+
+class ExportAuditTests(CorpusCase):
+    def test_torn_corrupt_missing_and_foreign_export_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(Path(temporary))
+            config = load_config(root)
+            train, validation, validation_text = self._opposite_pair(root)
+            export = corpus_paths(root)["train_export"]
+            original = export.read_bytes()
+            self.assertEqual(audit_corpus(root, config), [])
+
+            with export.open("ab") as handle:
+                handle.write(b'{"torn"')
+            torn = audit_corpus(root, config)
+            self.assertIn("torn_export", _codes(torn))
+            self._assert_details_omit(torn, validation_text)
+            export.write_bytes(original)
+
+            with export.open("ab") as handle:
+                handle.write(b"NOTJSON\n")
+            corrupt = audit_corpus(root, config)
+            self.assertIn("corrupt_export", _codes(corrupt))
+            self._assert_details_omit(corrupt, validation_text)
+            export.write_bytes(original)
+
+            kept = [
+                row
+                for row in (json.loads(line) for line in original.decode("utf-8").splitlines())
+                if row["doc_id"] != train.doc_id
+            ]
+            _rewrite(export, kept)
+            missing = audit_corpus(root, config)
+            self.assertIn("export_missing", _codes(missing))
+            self.assertTrue(any(item.subject == train.doc_id and item.code == "export_missing" for item in missing))
+            self.assertNotIn(validation.doc_id, export.read_text(encoding="utf-8"))
+            export.write_bytes(original)
+
+            rows = [json.loads(line) for line in original.decode("utf-8").splitlines()]
+            for row in rows:
+                if row["doc_id"] == train.doc_id:
+                    row["text"] = "marker"
+            _rewrite(export, rows)
+            mismatched = audit_corpus(root, config)
+            self.assertIn("export_mismatch", _codes(mismatched))
+            self._assert_details_omit(mismatched, validation_text)
+            export.write_bytes(original)
+
+            with export.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "doc_id": "sha256:" + "ab" * 32,
+                            "domain": "typography",
+                            "language": "en",
+                            "text": "marker",
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+            foreign = audit_corpus(root, config)
+            self.assertIn("export_foreign", _codes(foreign))
+            self.assertNotIn("validation_in_export", _codes(foreign))
+            self._assert_details_omit(foreign, validation_text)
+
+    def _opposite_pair(self, root: Path):
+        first = self.ingest(root, "seed-1", far_text(1), "group-1")
+        self.assertEqual(first.status, "accepted")
+        for seed in range(2, 80):
+            result = self.ingest(root, f"seed-{seed}", far_text(seed), f"group-{seed}")
+            self.assertEqual(result.status, "accepted")
+            if result.split != first.split:
+                train = first if first.split == "train" else result
+                validation = result if train is first else first
+                validation_text = far_text(1) if validation.doc_id == first.doc_id else far_text(seed)
+                return train, validation, validation_text
+        self.fail("hash assignment did not produce both splits")
+
+    def _assert_details_omit(self, findings, text: str) -> None:
+        token = text.split()[0]
+        for item in findings:
+            self.assertNotIn(text, item.detail)
+            self.assertNotIn(text, item.subject)
+            self.assertNotIn(token, item.detail)
+            self.assertNotIn(token, item.subject)
+
+
+if __name__ == "__main__":
+    unittest.main()
